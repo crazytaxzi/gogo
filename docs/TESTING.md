@@ -16,15 +16,18 @@ $env:TEMP = $run
 $env:TMP = $run
 $tests = @(
     'app', 'catalog', 'check', 'config-web', 'console', 'desktop-status', 'enrollment', 'incidents',
-    'link', 'operations', 'peer', 'protocol', 'reconcile', 'settings', 'tools', 'ui'
+    'link', 'operations', 'peer', 'protocol', 'reconcile', 'settings',
+    'toolbox-app', 'toolbox-web', 'tools', 'ui'
 ) | ForEach-Object { "test/$_.test.mjs" }
 node --test $tests
-node --test test/operations.test.mjs test/catalog.test.mjs
+node --test test/operations.test.mjs test/reconcile.test.mjs test/catalog.test.mjs
 ```
 
 The tests use local child processes, temporary state, fault injection and loopback listeners. The Windows enrollment tests use Windows PowerShell and CNG to create disposable credentials. On Windows one POSIX permission test is expected to skip. Inspect any other skip, failure or cancellation. A zero exit status on the local suite says nothing about external accounts or real network failover.
 
 [Configuration and recovery](Configuration.md) covers the setup document review, explicit witness binding, and recovery boundaries. For a setup or replay fixture, use a writable local Windows directory with absolute paths. Keep the manually bound witness outside the fixture state directory and retain its latest valid history when restoring fault-injection snapshots. These checks cover ordinary local Windows paths, including spaces. UNC shares, extended-length path forms and deep Windows paths remain outside the recorded qualification.
+
+[Local toolbox](Toolbox.md) describes the index fixture, ranked comparisons and a terminated rebuild. [Native file rehearsal](Rehearsal.md) gives the Windows verifier invocation. The source checkpoint passed on two physical Windows PCs using separate NTFS fixtures with verified cleanup. Run it independently on each target and record the exact source or payload under test.
 
 ## Windows desktop
 
@@ -97,6 +100,6 @@ The Session 0 monitor, packaged stdio worker and foreground broker are exercised
 
 ## Evidence for this checkpoint
 
-The source suite passed 133 tests with one expected POSIX-only skip on Windows. The packaged foreground broker and direct stdio replay passed in both MCP profiles. Isolated restore tests exercised two cases. A separately retained witness detected an older state tree, and an unavailable enrolled witness blocked effect writes. A coordinated rewind of state and witness remains unsafe without independently retained history. See [write safety](WriteSafety.md).
+Source regression tests cover discovery across both profiles, structured unavailable diagnostics, toolbox validation and index recovery, and durable replay of verified refusals. Packaged foreground broker and direct stdio replay passed in both MCP profiles at the B05 source checkpoint. Isolated restore tests exercised two cases. A separately retained witness detected an older state tree, and an unavailable enrolled witness blocked effect writes. A coordinated rewind of state and witness remains unsafe without independently retained history. See [write safety](WriteSafety.md).
 
-Windows engineering checks also covered the ordinary desktop output inventory, six offscreen renders, shutdown callbacks, missing payloads and elevation refusal. Windows Service Control Manager, full session restoration, provider, two-host and installed lifecycle qualification remain open.
+Windows engineering checks also covered the ordinary desktop output inventory, six offscreen renders, shutdown callbacks, missing payloads and elevation refusal. Windows Service Control Manager, full session restoration, provider, two-host and installed lifecycle qualification remain open. This repository supplies no signed installer.

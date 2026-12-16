@@ -3,12 +3,13 @@ import { openState } from './continuity.mjs'
 import { isDeepStrictEqual } from 'node:util'
 import { setTimeout as delay } from 'node:timers/promises'
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { Catalog } from './catalog.mjs'
 import { Incidents } from './incidents.mjs'
 import { Operations, resolveTarget } from './operations.mjs'
 import { validId, validPeer } from './settings.mjs'
 import { createProtocol } from './protocol.mjs'
-import { tools, filePrecondition, filePostcondition } from './tools.mjs'
+import { tools, FileGuardRefusal, filePrecondition, filePostcondition, releaseRecoveryProof } from './tools.mjs'
 
 function check(ok, code='INVALID_INPUT') {
   if (!ok) throw Object.assign(new Error(code),{code})
@@ -20,12 +21,39 @@ const shape = (properties, required=Object.keys(properties)) =>
 const string = {type:'string',minLength:1}
 const operationId = {...string,pattern:'^[a-zA-Z0-9_-]{1,128}$'}
 const limit = {type:'integer',minimum:1,maximum:50}
+const offset = {type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER}
 const io = new Map(tools.map(tool=>[tool.id,tool]))
 const id = {...string,maxLength:160,pattern:'^(?!(?:remote|host)\\.)[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$'}
 const expectedRevision = {...string,pattern:'^[a-f0-9]{64}$'}
 const definition = {id,title:{...string,maxLength:256},description:{...string,maxLength:8192},
   handler:{type:'string',enum:[...io.keys()]}, tags:{type:'array',items:{...string,maxLength:80},maxItems:64}}
 const required = ['id','title','description','handler']
+const manifest = {type:'string',maxLength:2**21}
+const importInput = shape({manifest,expectedRevision})
+const taggedImportInput = shape({action:{type:'string',enum:['import']},manifest,expectedRevision})
+const manifestImport = {id:'catalog.import',title:'Import catalog enablement',
+  description:'Apply reviewed comment changes to the editable manifest.',handler:'catalog.import',inputSchema:importInput}
+const importTool = {...manifestImport,readOnly:false}
+const importRow = {...manifestImport,enabled:true,deleted:false,conflict:false,
+  revision:createHash('sha256').update(JSON.stringify(manifestImport)).digest('hex')}
+const importWords = [importRow.id,importRow.title,importRow.description].join(' ').toLowerCase().match(/[\p{L}\p{N}]+/gu)
+
+function catalogRows(catalog) {
+  const rows=catalog.list()
+  if (catalog.get(importRow.id)) return rows
+  const index=rows.findIndex(row=>row.id>importRow.id)
+  rows.splice(index===-1?rows.length:index,0,structuredClone(importRow))
+  return rows
+}
+
+function matchesImport(query) {
+  const terms=query.toLowerCase().match(/[\p{L}\p{N}]+/gu)
+  return terms?.every(term=>importWords.some(word=>word.startsWith(term)))
+}
+
+function bindDefinition(fields) {
+  return {...fields,inputSchema:io.get(fields.handler).inputSchema}
+}
 
 // Only evaluate our own closed schemas. Catalog data cannot introduce validation code.
 function validate(value,spec) {
@@ -90,9 +118,9 @@ function management(verifiedStatus,incidents,desktopStatus) {
         ...(receipt.result?.declined && {declined:receipt.result.declined})}
     })
   add('catalog.list','List catalog','Inspect definitions, including disabled and conflicting entries.',true,
-    shape({offset:{type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER},limit},[]),
+    shape({offset,limit},[]),
     ({offset=0,limit=20},catalog)=>{
-      const rows = catalog.list()
+      const rows = catalogRows(catalog)
       const items = rows.slice(offset,offset+limit)
       return {items,nextOffset:offset+limit<rows.length?offset+limit:null}
     })
@@ -112,7 +140,7 @@ function management(verifiedStatus,incidents,desktopStatus) {
       return catalog.resolve(id,expectedRevision,deleted?null:fields,enabled)
     })
   function put({expectedRevision=null,...fields},catalog) {
-    return catalog.put({...fields,inputSchema:io.get(fields.handler).inputSchema},expectedRevision)
+    return catalog.put(bindDefinition(fields),expectedRevision)
   }
   add('catalog.create','Create tool','Bind a new catalog name to a local handler.',false,
     shape(definition,required),put)
@@ -125,6 +153,42 @@ function management(verifiedStatus,incidents,desktopStatus) {
         catalog.setEnabled(id,action==='enable',expectedRevision))
   }
   return entries
+}
+
+// Item or byte limits are upper bounds. The actual reply also has to fit its
+// connection's JSON-RPC budget, including the two encoded tool representations.
+function largestPrefix(length,makePage,fits) {
+  let best, low=1, high=length
+  while (low<=high) {
+    const count = Math.floor((low+high)/2)
+    const page = makePage(count)
+    if (fits(page)) {
+      best=page
+      low=count+1
+    } else high=count-1
+  }
+  return best
+}
+
+function boundedList(result,key,offset,fits,summary) {
+  const items = result[key]
+  if (!items.length || fits(result)) return result
+  const resume = result.nextOffset ?? null
+  const window = page => ({...result,[key]:page,
+    nextOffset:page.length<items.length ? offset+page.length : resume})
+  const page = largestPrefix(items.length,count=>window(items.slice(0,count)),fits)
+  return page ?? window([summary(items[0])])
+}
+
+function boundedFile(result,fits) {
+  if (!result.bytes || fits(result)) return result
+  const utf8 = result.encoding==='utf8'
+  const units = utf8 ? Array.from(result.data) : Buffer.from(result.data,'base64')
+  return largestPrefix(units.length,count=>{
+    const data = utf8 ? units.slice(0,count).join('') : units.subarray(0,count).toString('base64')
+    const bytes = utf8 ? Buffer.byteLength(data) : count
+    return {...result,data,bytes,eof:result.offset+bytes>=result.size}
+  },fits) ?? result
 }
 
 function modeFor(compact,name,params) {
@@ -142,8 +206,8 @@ function modeFor(compact,name,params) {
 }
 
 // Persist definitive refusals as outcomes. Unexpected exceptions retain an uncertain claim.
-const refusals = new Set(['STALE_DECISION','INVALID_DECISION','STALE_REVISION','INVALID_DEFINITION',
-  'INVALID_CHOICE','NO_CONFLICT','NO_CHANGE','VERIFY_FAILED_RESTORED','CONFLICT','DELETED','INVALID_INPUT','HASH_MISMATCH','UNSAFE_PATH','UNSAFE_TARGET','FILE_TOO_LARGE'])
+const managementRefusals = new Set(['STALE_DECISION','INVALID_DECISION','STALE_REVISION','INVALID_DEFINITION',
+  'INVALID_CHOICE','NO_CONFLICT','CONFLICT','DELETED','INVALID_INPUT','INVALID_MANIFEST','MANIFEST_TOO_LARGE'])
 
 // All catalog snapshots contain the initial built-ins, even after edits and deletion.
 // Treat every history as untrusted, including earlier versions of deleted entries.
@@ -177,7 +241,7 @@ export function createApp(options) {
     (options.peerMachine===undefined || validPeer(machine,options.peerMachine)) &&
     typeof stateDir==='string' && isAbsolute(stateDir) && !stateDir.includes('\0'),'INVALID_CONFIG')
   const stores = []
-  let peer,candidate
+  let peer,candidate,lastLinkStatus
   function close() {
     candidate?.close()
     peer?.close()
@@ -215,6 +279,21 @@ export function createApp(options) {
       const status=peer?.status()
       return status?.connected ? status.machine : ''
     }
+    function getPeerObservation() {
+      const status=peer?.status()
+      if (status?.machine) return status
+      const expected=optionsPeer || settings.current().values.peerId || enrollment?.current().peer?.machine
+      const previous=lastLinkStatus?.()
+      if (previous?.machine && (!expected || expected===previous.machine)) return {...previous,connected:false}
+      return {machine:expected}
+    }
+
+    function sealOutcome(id,digest,value,at,intent) {
+      const completedAt=witness.seal(id,digest,value,at)
+      // A crash during cleanup leaves an authenticated outcome available to replay.
+      if (value.value?.recovered) releaseRecoveryProof(intent)
+      return completedAt
+    }
 
     async function replay(request) {
       // A simultaneous winner may still be between its two durable commits.
@@ -236,7 +315,7 @@ export function createApp(options) {
               result={value}
             }
             return {verified:true,result}
-          }, (value,at)=>witness.seal(request.operationId,receipt.digest,value,at))
+          }, (value,at)=>sealOutcome(request.operationId,receipt.digest,value,at,intent))
         }
         const prior = operations.replay(request)
         check(prior,'OPERATION_UNKNOWN')
@@ -291,6 +370,7 @@ export function createApp(options) {
         peer?.close()
         peer=pending
         candidate=undefined
+        lastLinkStatus=active.status
         return active
       }})
       candidate=pending
@@ -298,6 +378,7 @@ export function createApp(options) {
     }
 
     function implementation(row) {
+      if (row===importRow) return importTool
       const handler = handlers.get(row.handler)
       check(handler && (row.id===row.handler ||
         (!internal.has(row.id) && !internal.has(row.handler))),'INVALID_DEFINITION')
@@ -307,12 +388,98 @@ export function createApp(options) {
       return {ref:'host.'+row.id,target:machine,title:row.title,description:row.description,
         revision:row.revision,readOnly:implementation(row).readOnly}
     }
-    async function dispatch(name,params) {
+    function assertAvailable() {
       check(stores.length,'CLOSED')
       assertPresent()
+    }
+    function eligible(id,revision) {
+      const stored=catalog.get(id)
+      const row=stored ?? (id===importRow.id?importRow:null)
+      if (revision!==undefined) check(row?.revision===revision,'STALE_REVISION')
+      check(row && !row.deleted,'TOOL_NOT_FOUND')
+      check(!row.conflict,'CONFLICT')
+      check(row.enabled,'TOOL_DISABLED')
+      return row
+    }
+    function checkToolArgs(tool,args) {
+      validate(args,tool.inputSchema)
+      if (internal.has(tool.id) && tool.id.startsWith('catalog.') && args.id)
+        checkEditable(args.id)
+      if (args.path && isAbsolute(args.path)) check(!protectedPath(args.path),'PROTECTED_STATE')
+    }
+    async function invokeRead(tool,args) {
+      check(tool.readOnly,'READ_ONLY_REQUIRED')
+      checkToolArgs(tool,args)
+      const result=await tool.invoke(args,internal.has(tool.id)?catalog:{protectedPath})
+      return tool.id==='system.info'?{...result,machine}:result
+    }
+    const protectedIds=new Set(internal.keys())
+    function checkEditable(id) {
+      // A pre-existing tool or tombstone keeps its catalog ID. The shortcut is
+      // local and stays outside the graph exchanged with other installations.
+      check(!protectedIds.has(id) && (id!==importRow.id || catalog.get(id)),'PROTECTED_TOOL')
+    }
+    const toolbox={
+      handlers() {
+        assertAvailable()
+        return [...io.values()].map(({id,title,readOnly,inputSchema})=>
+          ({id,title,readOnly,inputSchema:structuredClone(inputSchema)}))
+      },
+      inspect(args) {
+        assertAvailable()
+        validate(args,shape({id,revision:expectedRevision,offset,limit},['id']))
+        const {id:toolId,revision,...page}=args
+        checkEditable(toolId)
+        const current=catalog.get(toolId)
+        check(current,'TOOL_NOT_FOUND')
+        const selected=revision===undefined?current:catalog.inspect(toolId,revision)
+        check(selected,'REVISION_NOT_FOUND')
+        const {items:revisions,nextOffset}=catalog.history(toolId,page)
+        return {current,selected,revisions,branches:catalog.branches(toolId),nextOffset}
+      },
+      diff(args) {
+        assertAvailable()
+        validate(args,shape({id,beforeRevision:expectedRevision,afterRevision:expectedRevision,
+          definition:shape(definition,required)},[]))
+        const {id:toolId=args.definition?.id,beforeRevision=null,afterRevision,definition:draft}=args
+        check(toolId && (draft?afterRevision===undefined && draft.id===toolId:beforeRevision && afterRevision))
+        checkEditable(toolId)
+        return catalog.diff(toolId,beforeRevision,draft?bindDefinition(draft):afterRevision)
+      },
+      async test(args) {
+        assertAvailable()
+        validate(args,shape({id,expectedRevision,args:{type:'object'}},['id','expectedRevision']))
+        checkEditable(args.id)
+        const row=eligible(args.id,args.expectedRevision)
+        const tool=implementation(row)
+        check(isDeepStrictEqual(row.inputSchema,tool.inputSchema),'INVALID_DEFINITION')
+        return {result:await invokeRead(tool,args.args??{})}
+      },
+      export() {
+        assertAvailable()
+        return catalog.editorManifest(protectedIds)
+      },
+      previewImport(args) {
+        assertAvailable()
+        validate(args,shape({manifest}))
+        return catalog.previewEditorManifest(args.manifest,protectedIds)
+      }
+    }
+    async function dispatch(name,params,{fitsResponse}={}) {
+      assertAvailable()
       if (name==='capabilities.search') {
-        validate(params,shape({query:{...string,maxLength:1024,pattern:'\\S'},limit},['query']))
-        return {machine,matches:catalog.search(params.query,params.limit??searchLimit).map(match)}
+        const offsetLimit = {type:'integer',minimum:0,maximum:50}
+        validate(params,shape({query:{...string,maxLength:1024,pattern:'\\S'},limit,offset:offsetLimit},['query']))
+        const {query,limit:windowSize=searchLimit,offset=0} = params
+        check(offset<=windowSize)
+        const rows = offset===windowSize ? [] : catalog.search(query,windowSize)
+        if (offset<windowSize && rows.length<windowSize && matchesImport(query) && !catalog.get(importRow.id))
+          rows.push(importRow)
+        const fetchMatches=rows.slice(offset)
+        const result = {machine,matches:fetchMatches.map(match)}
+        if (!fitsResponse) return result
+        return boundedList(result,'matches',offset,fitsResponse,
+          ({ref,target,revision,readOnly})=>({ref,target,revision,readOnly,detailsOmitted:true}))
       }
       const mode = modeFor(compact,name,params)
       const {target,id} = resolveTarget(machine,params.ref,getPeerId())
@@ -331,50 +498,60 @@ export function createApp(options) {
       const request = {operationId:params.operationId,owner:'local-owner',target,tool:id,args}
       if (mode==='run' && (operations.status(request.operationId) || witness.digest(request.operationId) || witness.has(request.operationId)))
         return replay(request)
-      const row = catalog.get(id)
-      check(row && !row.deleted,'TOOL_NOT_FOUND')
-      check(!row.conflict,'CONFLICT')
-      check(row.enabled,'TOOL_DISABLED')
+      const row=eligible(id)
       const tool = implementation(row)
-      const invoke = (input,context) => internal.has(id)?tool.invoke(input,catalog):tool.invoke(input,context)
-      if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],
-        inputSchema:structuredClone(tool.inputSchema)}
-      check(mode==='read'?tool.readOnly:!tool.readOnly,mode==='read'?'READ_ONLY_REQUIRED':'WRITE_REQUIRED')
-      validate(args,tool.inputSchema)
-      if (internal.has(id) && id.startsWith('catalog.') && args.id)
-        check(!internal.has(args.id),'PROTECTED_TOOL')
-      if (args.path && isAbsolute(args.path)) check(!protectedPath(args.path),'PROTECTED_STATE')
-      if (mode==='read') {
-        const result = await invoke(args)
-        return tool.id==='system.info'?{...result,machine}:result
+      const taggedImport=tool.id==='catalog.edit' && Object.hasOwn(args,'action')
+      const importing=row===importRow || taggedImport
+      const managementWrite=importing || internal.has(id)
+      const invoke = (input,context) => {
+        if (importing) return catalog.applyEditorManifest(input.manifest,input.expectedRevision,protectedIds)
+        return tool.invoke(input,internal.has(id)?catalog:context)
       }
+      if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],
+        ...(tool.id==='catalog.edit' && {description:row.description+' Also apply reviewed manifest enablement.'}),
+        inputSchema:structuredClone(tool.id==='catalog.edit'?
+          {type:'object',oneOf:[tool.inputSchema,taggedImportInput]}:tool.inputSchema)}
+      if (mode==='read') {
+        const result=await invokeRead(tool,args)
+        if (fitsResponse && id==='catalog.list') {
+          return boundedList(result,'items',args.offset??0,fitsResponse,
+            ({id,revision,enabled,conflict,deleted})=>({id,revision,enabled,conflict,deleted,detailsOmitted:true}))
+        }
+        if (fitsResponse && tool.id==='file.read') return boundedFile(result,fitsResponse)
+        return result
+      }
+      check(!tool.readOnly,'WRITE_REQUIRED')
+      if (taggedImport) validate(args,taggedImportInput)
+      else checkToolArgs(tool,args)
       const claim = {...request,revision:row.revision}
       const digest=operations.digest(claim)
       const createdAt=witness.reserve(claim,tool.id,operations,()=>filePrecondition(tool.id,args))
       if (!createdAt) return replay(request)
+      let recoveryIntent
       const outcome = await operations.execute(claim,async input=>{
         try {
           const value=await witness.dispatch(request.operationId,operations,intent=>{
             if (input.path && isAbsolute(input.path)) check(!protectedPath(input.path),'PROTECTED_STATE')
             const provider=tool.id.startsWith('catalog.')?catalog:tool.id==='incident.decide'?incidents:null
+            if (intent.handler==='file.recover') recoveryIntent=intent
             const apply=()=>invoke(input,intent)
             return provider?provider.withClaim(digest,result=>witness.sign(digest,result),apply):apply()
           })
           return {value}
         }
         catch (error) {
-          if (!refusals.has(error.code)) throw error
+          if (!(error instanceof FileGuardRefusal) && !(managementWrite && managementRefusals.has(error.code))) throw error
           return {declined:error.code}
         }
-      },(value,at)=>witness.seal(request.operationId,digest,value,at),createdAt)
+      },(value,at)=>sealOutcome(request.operationId,digest,value,at,recoveryIntent),createdAt)
       check(!outcome.declined,outcome.declined)
       return outcome.value
     }
     return {
-      dispatch,attachPeer,settings,close,fenceWriter:()=>witness.fence(operations),
+      dispatch,attachPeer,settings,toolbox,close,fenceWriter:()=>witness.fence(operations),
       register:local=>trustedEnrollment().register(local),
       enroll:(local,remote,previous)=>trustedEnrollment().enroll(local,remote,previous),
-      handle:createProtocol({machine,compact,dispatch,title:serverTitle,searchLimit,getPeerId})
+      handle:createProtocol({machine,compact,dispatch,title:serverTitle,searchLimit,getPeerId,getPeerObservation})
     }
   } catch (error) {
     close()

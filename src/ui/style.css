@@ -238,3 +238,35 @@ code {color:#99c7da;font-size:.85rem;margin-left:.8rem}
 @media (max-width:600px) {
   #settings fieldset {grid-template-columns:minmax(0,1fr)}
 }
+
+#tools {--tool-accent:#ffab70}
+#toolsTitle {color:var(--tool-accent)}
+#toolEditor,#toolTransfer {margin-block:1rem;padding:.9rem;border:1px solid var(--edge)}
+#toolEditor h3,#toolTransfer h3 {margin:0}
+#toolHeading {min-width:0;overflow-wrap:anywhere}
+#toolTransfer h3 {margin-bottom:.65rem}
+#toolMachine,#toolRevision,#toolTestNotice {color:var(--soft);overflow-wrap:anywhere}
+#toolMessage:not(:empty) {margin-top:.6rem}
+#toolHistory,#toolLifecycle,#toolTest,#toolReview,#toolSchema {margin-block:.8rem}
+#toolHistory {display:flex;align-items:center;flex-wrap:wrap;gap:.5rem}
+#toolVersion {min-width:0;max-width:100%}
+.tool-fields {display:grid;grid-template-columns:minmax(9rem,1fr) minmax(0,3fr);gap:.65rem;margin-top:.7rem}
+.tool-fields label {align-self:start;padding-top:.3rem}
+.tool-fields :is(input,textarea,select),#toolArgs {width:100%;min-width:0}
+#tools textarea {background:#080f1a;color:inherit;border:1px solid var(--edge);padding:.5rem;font:inherit;resize:vertical}
+.tool-actions {display:flex;align-items:center;flex-wrap:wrap;gap:.6rem;margin-top:.65rem}
+#toolTest textarea {display:block;margin:.4rem 0;max-width:40rem;font-family:monospace}
+#toolReview {border-inline-start:2px solid var(--tool-accent);padding-inline-start:.8rem}
+#toolReview h4 {margin:.5rem 0}
+#tools pre {white-space:pre-wrap;overflow-wrap:anywhere;max-height:18rem;overflow:auto;background:#080f1a;padding:.6rem}
+#tools :is(button,input,select,textarea):disabled {opacity:.61;cursor:default}
+#tools :is(input,select,textarea):read-only {overflow-wrap:anywhere}
+#applyTool:enabled,#newTool:enabled {border-color:var(--tool-accent)}
+@media(max-width:600px) {
+  .tool-fields {grid-template-columns:minmax(0,1fr);gap:.4rem}
+  #toolEditor,#toolTransfer {padding:.65rem}
+}
+@media(forced-colors:active) {
+  #toolReview {border-color:Highlight}
+  #tools textarea:focus-visible {outline:3px dashed Highlight}
+}

@@ -6,7 +6,20 @@
 
 Start `node src/main.mjs --machine Node-A --state <absolute-directory>` from the repository root. Substitute a real, private test directory. Select a distinct installation ID such as `Node-B` for a second worker and give it **different state**. Use the same ID when reopening an existing directory. See the [installation ID rules](ARCHITECTURE.md). The process accepts newline-delimited JSON-RPC over stdio. Do not send HTTP headers or log lines to its input. The worker can access files available to the account running it.
 
-Send these messages individually, waiting for each request's response. The initialized notification has no response. The implementation negotiates `2025-11-25` and `2025-06-18`.
+### Modern client
+
+Use MCP `2026-07-28` for stateless requests. Include the protocol version and client capabilities in `params._meta` on each request. A client can call `server/discover` for the supported versions, tool capability and machine identity, or call `tools/list` directly. An unsupported version produces error `-32022` with the requested and supported versions.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}
+```
+
+Completed results include `resultType: "complete"` and `_meta["io.modelcontextprotocol/serverInfo"]`. Discover and list responses have a zero cache lifetime so a client can refresh changes to the active profile or known targets. See [MCP discovery](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) and [protocol version compatibility](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning).
+
+### Legacy client
+
+For `2025-11-25` or `2025-06-18`, send `initialize` followed by `notifications/initialized`. Send each message individually and wait for request replies. The notification has no reply. Both discovery paths report the same machine identity and expose the same active tool schemas.
 
 ```jsonl
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"local-check","version":"1.0"}}}
@@ -23,14 +36,32 @@ Expect a tool list, search matches, a description with an input schema and a loc
 
 | Default tool | Arguments inside `params.arguments` |
 | --- | --- |
-| `capabilities.search` | Nonblank `query` and optional `limit` from 1 through 50. The saved search limit supplies the default, initially 3. |
+| `capabilities.search` | Nonblank `query`, optional rank-window `limit` from 1 through 50, optional continuation `offset` and optional `maxResponseBytes`. The saved search limit supplies the default, initially 3. |
 | `capabilities.describe` | `ref` |
-| `capabilities.read` | `ref` and optional `args` for a read-only handler |
+| `capabilities.read` | `ref`, optional handler `args` and optional `maxResponseBytes` |
 | `capabilities.run` | `ref`, `target`, `operationId` and any required handler fields in `args` |
 
-Enable the compact profile with `--compact` or the saved preference. Search stays the same. Restart the worker after changing its title, profile, default search limit or expected peer ID. Call `capabilities.define` with `mode` set to `describe`, `read` or `run` for the other operations. Omitting the mode describes the reference. `define` is the dispatch interface, not a code loader.
+Enable the compact profile with `--compact` or the saved preference. Search stays the same. Restart the worker after changing its title, profile, default search limit or expected peer ID. Call `capabilities.define` with `mode` set to `describe`, `read` or `run` for the other operations. Omit `mode` to describe a reference using only `ref`. Explicit `read` mode accepts the same arguments as `capabilities.read`. Explicit `run` mode requires the same write authority as `capabilities.run`.
 
 Use `host.` for the local installation. A write's `target` must match its installation ID. Use a distinct operation ID of 1–128 ASCII letters, digits, underscores or hyphens per intent. Keep it unchanged on a retry. The JSON-RPC request ID only correlates messages. `remote.mcp.heart` requires an enrolled, authenticated peer with an observed state. A saved peer ID alone does not advertise a destination. Ordinary remote tools are unavailable.
+
+## Response budgets and continuation
+
+The worker caps outbound JSON-RPC lines at 8 MiB. To work within a smaller adapter limit, put `maxResponseBytes` in the outer search or read arguments. For compact reads place it alongside `mode`, outside the handler's `args`. It accepts an integer from 1,024 through 8,388,608. Start at 6,144 bytes on a connector with an 8,000-character cutoff and measure the actual connector reply.
+
+The byte count includes the full UTF-8 JSON-RPC envelope, request ID, escaping, both MCP payload representations and the line terminator. The server shortens eligible pages before sending them. If the ID leaves too little room for a tool response, the server replies with a correlated JSON-RPC parameter error, which can exceed the requested tool budget.
+
+| Capability | How to continue |
+| --- | --- |
+| `capabilities.search` | When a small byte budget splits the ranked window, pass `nextOffset` as `offset` with the same query, limit and budget. A missing or null offset ends the window. |
+| `host.catalog.list` | Pass `nextOffset` as `args.offset`. A null offset ends the catalog. |
+| `host.file.read` | Add the result's `bytes` to `args.offset` until `eof` is true. UTF-8 pages end at whole characters. |
+
+An entry with `detailsOmitted: true` was too large for an individual page. Its identity and revision remain available. Inspect it individually with a larger response budget where supported. An oversized result without a pageable representation produces `RESULT_TOO_LARGE`. Catalog and search offsets are views of the current catalog. Refresh from the beginning after catalog changes.
+
+## Unavailable capabilities
+
+An unavailable peer or missing, disabled or conflicting local capability can return a structured tool error. Read `code`, `ref`, `machine`, `freshness`, `reason` and `nextAction` from `structuredContent`. `machine` is null when the peer is unidentified. A configured peer can be named during a link failure. Without a valid timestamp, `freshness.status` is `unknown` and `observedAt` and `ageMs` are null. A prior observation can be `stale`, with its age measured at the failed call.
 
 ## Handler inventory
 

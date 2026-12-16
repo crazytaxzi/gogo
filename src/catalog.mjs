@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
+import { validId } from './settings.mjs'
 
 function check(ok, code = 'INVALID_DEFINITION') {
   if (!ok) throw Object.assign(new Error(code), { code })
@@ -13,6 +15,8 @@ const identifier = id => text(id, 160) && /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)
 const exact = (v, required, optional = []) => plain(v) && required.every(k => Object.hasOwn(v,k)) &&
   Reflect.ownKeys(v).every(k => required.includes(k) || optional.includes(k))
 const dense = v => Array.isArray(v) && Object.keys(v).length === v.length && Array.from(v.keys()).every(i => Object.hasOwn(v,i))
+const revisionId = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
+const schemaTypes = new Set(['array','boolean','integer','null','number','object','string'])
 
 // Normalize object order before hashing so a JSON round trip cannot create a fork.
 function canonical(value, depth = 0) {
@@ -25,6 +29,40 @@ function canonical(value, depth = 0) {
   if (dense(value)) return value.map(v => canonical(v, depth+1))
   check(plain(value) && Reflect.ownKeys(value).length === Object.keys(value).length)
   return Object.fromEntries(Object.keys(value).sort().map(k => [k,canonical(value[k],depth+1)]))
+}
+
+// Catalog schemas are inert metadata. The app matches them to the registered
+// implementation before invoking a tool.
+function checkSchema(schema) {
+  if (typeof schema === 'boolean') return
+  check(plain(schema))
+  if (Object.hasOwn(schema,'type')) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type]
+    check(types.length && types.every(type => schemaTypes.has(type)) &&
+      new Set(types).size === types.length)
+  }
+  if (Object.hasOwn(schema,'required')) {
+    check(Array.isArray(schema.required) && schema.required.every(k => text(k,256)) &&
+      new Set(schema.required).size === schema.required.length)
+  }
+  for (const key of ['properties','patternProperties','dependentSchemas','$defs','definitions']) {
+    if (!Object.hasOwn(schema,key)) continue
+    check(plain(schema[key]))
+    for (const child of Object.values(schema[key])) checkSchema(child)
+  }
+  for (const key of ['allOf','anyOf','oneOf','prefixItems']) {
+    if (!Object.hasOwn(schema,key)) continue
+    check(Array.isArray(schema[key]) && schema[key].length)
+    for (const child of schema[key]) checkSchema(child)
+  }
+  for (const key of ['additionalProperties','additionalItems','propertyNames','contains',
+    'not','if','then','else','unevaluatedProperties','unevaluatedItems','contentSchema']) {
+    if (Object.hasOwn(schema,key)) checkSchema(schema[key])
+  }
+  if (Object.hasOwn(schema,'items')) {
+    const items = Array.isArray(schema.items) ? schema.items : [schema.items]
+    for (const item of items) checkSchema(item)
+  }
 }
 
 function definition(input, handlers) {
@@ -40,13 +78,9 @@ function definition(input, handlers) {
   if (Object.hasOwn(input,'inputSchema')) {
     const schema = input.inputSchema
     check(plain(schema) && schema.type === 'object')
-    if (Object.hasOwn(schema,'properties')) check(plain(schema.properties))
-    if (Object.hasOwn(schema,'required')) {
-      check(dense(schema.required) && schema.required.every(k => text(k,256)) &&
-        new Set(schema.required).size === schema.required.length)
-    }
     result.inputSchema = canonical(schema)
     check(Buffer.byteLength(JSON.stringify(result.inputSchema)) <= 65536)
+    checkSchema(result.inputSchema)
   }
   return result
 }
@@ -92,7 +126,21 @@ function manifestLine({enabled,deleted,conflict,...fields}) {
   return JSON.stringify(fields)
 }
 
-import { validId } from './settings.mjs'
+const maxEditorManifestBytes = 2 * 1024 * 1024
+const manifestText = rows => rows.map(row => (row.enabled ? '' : '# ') + manifestLine(row)).join('\n')
+
+function manifestChanges(source, rows) {
+  check(typeof source === 'string','INVALID_MANIFEST')
+  const lines = source === '' ? [] : source.replace(/\r?\n$/,'').split(/\r?\n/)
+  check(lines.length === rows.length,'INVALID_MANIFEST')
+  const changes = []
+  for (const [i,row] of rows.entries()) {
+    const enabled = !lines[i].startsWith('# ')
+    check(lines[i].replace(/^# /,'') === manifestLine(row),'INVALID_MANIFEST')
+    if (enabled !== row.enabled) changes.push({row,enabled})
+  }
+  return changes
+}
 
 export class Catalog {
   #db
@@ -106,8 +154,9 @@ export class Catalog {
     this.#handlers = new Set(handlers)
     this.#db = new DatabaseSync(file, {timeout:5000})
     try {
+      const {journal_mode:journalMode} = this.#db.prepare('PRAGMA journal_mode=WAL').get()
+      check(journalMode === (file === ':memory:' ? 'memory' : 'wal'),'WAL_UNAVAILABLE')
       this.#db.exec(`
-        PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS write_receipts(digest TEXT PRIMARY KEY, result TEXT NOT NULL, mac TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS changes(
@@ -117,7 +166,6 @@ export class Catalog {
         CREATE TABLE IF NOT EXISTS superseded(revision TEXT PRIMARY KEY REFERENCES changes) STRICT;
         CREATE VIEW IF NOT EXISTS tips AS
           SELECT * FROM changes WHERE revision NOT IN (SELECT revision FROM superseded);
-        CREATE VIRTUAL TABLE IF NOT EXISTS discovery USING fts5(tool,title,description,tags,revision UNINDEXED);
       `)
       this.rebuildIndex()
     } catch (e) {
@@ -170,6 +218,50 @@ export class Catalog {
     return project(this.#tips(id))
   }
 
+  inspect(id, revision) {
+    check(identifier(id),'INVALID_ID')
+    if (revision === undefined) return this.get(id)
+    check(revisionId(revision),'INVALID_REVISION')
+    const row = this.#db.prepare('SELECT body FROM changes WHERE tool=? AND revision=?').get(id,revision)
+    if (row) return project([JSON.parse(row.body)])
+    const current = this.get(id)
+    return current?.revision === revision ? current : null
+  }
+
+  history(id, {offset=0,limit=50} = {}) {
+    check(identifier(id),'INVALID_ID')
+    check(Number.isSafeInteger(offset) && offset >= 0 &&
+      Number.isSafeInteger(limit) && limit >= 1 && limit <= 50,'INVALID_PAGE')
+    const rows = this.#db.prepare(
+      'SELECT body FROM changes WHERE tool=? ORDER BY depth DESC,revision LIMIT ? OFFSET ?'
+    ).all(id,limit+1,offset)
+    const items = rows.slice(0,limit).map(({body}) => {
+      const {revision,parents,enabled,deleted} = JSON.parse(body)
+      return {revision,parents,enabled,deleted}
+    })
+    return {items,nextOffset:rows.length > limit ? offset+limit : null}
+  }
+
+  testDefinition(input) {
+    return definition(input,this.#handlers)
+  }
+
+  diff(id, beforeRevision, afterRevisionOrDraft) {
+    check(identifier(id),'INVALID_ID')
+    check(beforeRevision === null || revisionId(beforeRevision),'INVALID_REVISION')
+    const before = beforeRevision === null ? {} : this.inspect(id,beforeRevision)
+    check(before,'REVISION_NOT_FOUND')
+    const committed = typeof afterRevisionOrDraft === 'string'
+    const after = committed ? this.inspect(id,afterRevisionOrDraft) : this.testDefinition(afterRevisionOrDraft)
+    check(after,'REVISION_NOT_FOUND')
+    check(after.id === id)
+    const fields = ['title','description','handler','tags','inputSchema']
+    if (committed) fields.push('enabled','deleted','conflict')
+    const changes = fields.filter(field => !isDeepStrictEqual(before[field],after[field]))
+      .map(field => ({field,before:before[field] ?? null,after:after[field] ?? null}))
+    return {beforeRevision,afterRevision:after.revision ?? null,changes}
+  }
+
   // Individual versions are for inspection. Only get(id) describes readiness
   // and supplies the combined revision needed to resolve a conflict.
   branches(id) {
@@ -185,17 +277,18 @@ export class Catalog {
     return Array.from(byTool.values(),project).filter(row => row.conflict || !row.deleted)
   }
 
-  #index(row) {
+  #index(row,insert) {
     if (row.enabled && this.#handlers.has(row.handler)) {
-      this.#db.prepare('INSERT INTO discovery VALUES(?,?,?,?,?)')
-        .run(row.id,row.title,row.description,(row.tags ?? []).join(' '),row.revision)
+      insert.run(row.id,row.title,row.description,(row.tags ?? []).join(' '),row.revision)
     }
   }
 
   rebuildIndex() {
     this.#transaction(() => {
-      this.#db.exec('DELETE FROM discovery')
-      for (const row of this.list()) this.#index(row)
+      this.#db.exec('DROP TABLE IF EXISTS discovery')
+      this.#db.exec('CREATE VIRTUAL TABLE discovery USING fts5(tool,title,description,tags,revision UNINDEXED)')
+      const insert = this.#db.prepare('INSERT INTO discovery VALUES(?,?,?,?,?)')
+      for (const row of this.list()) this.#index(row,insert)
     })
   }
 
@@ -224,7 +317,7 @@ export class Catalog {
   #refresh(id) {
     this.#db.prepare('DELETE FROM discovery WHERE tool=?').run(id)
     const row = this.get(id)
-    this.#index(row)
+    this.#index(row,this.#db.prepare('INSERT INTO discovery VALUES(?,?,?,?,?)'))
     return row
   }
 
@@ -320,21 +413,50 @@ export class Catalog {
   }
 
   exportManifest() {
-    return this.list().filter(row => !row.conflict)
-      .map(row => (row.enabled ? '' : '# ') + manifestLine(row)).join('\n')
+    return manifestText(this.list().filter(row => !row.conflict))
+  }
+
+  #applyManifestChanges(changes) {
+    for (const {row,enabled} of changes) this.#write(row.id,row.revision,'toggle',enabled)
+    return {changed:changes.length}
   }
 
   applyManifest(source) {
+    return this.#transaction(() => this.#applyManifestChanges(
+      manifestChanges(source,this.list().filter(row => !row.conflict))
+    ))
+  }
+
+  #editorState(protectedIds) {
+    const excluded = new Set(protectedIds)
+    const rows = this.list().filter(row => !row.conflict && !excluded.has(row.id))
+    const manifest = manifestText(rows)
+    check(Buffer.byteLength(manifest) <= maxEditorManifestBytes,'MANIFEST_TOO_LARGE')
+    return {rows,manifest,revision:digest(manifest)}
+  }
+
+  editorManifest(protectedIds) {
+    const {manifest,revision} = this.#editorState(protectedIds)
+    return {manifest,revision}
+  }
+
+  previewEditorManifest(source, protectedIds) {
     check(typeof source === 'string','INVALID_MANIFEST')
+    check(Buffer.byteLength(source) <= maxEditorManifestBytes,'MANIFEST_TOO_LARGE')
+    const {rows,revision} = this.#editorState(protectedIds)
+    const changes = manifestChanges(source,rows)
+      .map(({row,enabled}) => ({id:row.id,before:row.enabled,after:enabled}))
+    return {revision,changes}
+  }
+
+  applyEditorManifest(source, expectedRevision, protectedIds) {
+    check(typeof source === 'string','INVALID_MANIFEST')
+    check(Buffer.byteLength(source) <= maxEditorManifestBytes,'MANIFEST_TOO_LARGE')
+    check(revisionId(expectedRevision),'INVALID_REVISION')
     return this.#transaction(() => {
-      const rows = this.list().filter(row => !row.conflict)
-      const lines = source === '' ? [] : source.replace(/\r?\n$/,'').split(/\r?\n/)
-      check(lines.length === rows.length,'INVALID_MANIFEST')
-      for (const [i,row] of rows.entries()) {
-        const enabled = !lines[i].startsWith('# ')
-        check(lines[i].replace(/^# /,'') === manifestLine(row),'INVALID_MANIFEST')
-        if (enabled !== row.enabled) this.#write(row.id,row.revision,'toggle',enabled)
-      }
+      const {rows,revision} = this.#editorState(protectedIds)
+      check(revision === expectedRevision,'STALE_REVISION')
+      return this.#applyManifestChanges(manifestChanges(source,rows))
     })
   }
 }

@@ -15,6 +15,15 @@ const configWrites = new Map([
   ['/api/config','save'],['/api/config/restore','restore'],['/api/config/import','import'],
   ['/api/config/preview','preview']
 ])
+const toolboxReads = new Map([['/api/toolbox/handlers','handlers'],['/api/toolbox/export','export']])
+const toolboxQueries = new Map([
+  ['/api/toolbox/inspect','inspect'],['/api/toolbox/diff','diff'],
+  ['/api/toolbox/test','test'],['/api/toolbox/preview-import','previewImport']
+])
+const toolboxWrites = new Set(['create','edit','enable','disable','delete','resolve'])
+// A JSON string may expand a single byte to a six-byte escape.
+const manifestBodyLimit = 6 * 2 * 1024 * 1024 + 4096
+const toolboxBodyLimit = 128*1024
 const legacyPaths = new Set(['/api/settings','/api/status','/api/action'])
 
 const assets = new Map([
@@ -30,10 +39,14 @@ const headers = {
   'X-Content-Type-Options':'nosniff'
 }
 const errors = new Map([
-  ['INVALID_INPUT',400],['UNAUTHORIZED',401],['FORBIDDEN',403],['PROTECTED_TOOL',403],
-  ['NOT_FOUND',404],['METHOD_NOT_ALLOWED',405],['BODY_TOO_LARGE',413],['JSON_REQUIRED',415],
+  ...['INVALID_INPUT','INVALID_ID','INVALID_DEFINITION','INVALID_MANIFEST','INVALID_IMPORT',
+    'INVALID_CHOICE','INVALID_OPERATION','INVALID_PATH','UNSAFE_PATH','FILE_TOO_LARGE'].map(code=>[code,400]),
+  ['UNAUTHORIZED',401],['FORBIDDEN',403],['PROTECTED_TOOL',403],['PROTECTED_STATE',403],['EACCES',403],['EPERM',403],
+  ['NOT_FOUND',404],['REVISION_NOT_FOUND',404],['METHOD_NOT_ALLOWED',405],
+  ['BODY_TOO_LARGE',413],['MANIFEST_TOO_LARGE',413],['JSON_REQUIRED',415],
   ...['OPERATION_CONFLICT','OPERATION_UNKNOWN','STALE_REVISION','STALE_DECISION',
-    'INVALID_DECISION','REVIEW_REQUIRED','NO_LAST_GOOD','CONFLICT','DELETED','TOOL_DISABLED','TOOL_NOT_FOUND'].map(code=>[code,409])
+    'INVALID_DECISION','REVIEW_REQUIRED','NO_LAST_GOOD','CONFLICT','NO_CONFLICT','DELETED','TOOL_DISABLED',
+    'TOOL_NOT_FOUND','TARGET_MISMATCH','READ_ONLY_REQUIRED','NO_CHANGE','WRITE_IN_PROGRESS'].map(code=>[code,409])
 ])
 
 function check(valid,code='INVALID_INPUT') {
@@ -47,14 +60,14 @@ function single(req,name) {
   const values = req.headersDistinct[name]
   return values?.length===1 ? values[0] : ''
 }
-async function body(req) {
+async function body(req,maxBytes=4096) {
   check(/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(single(req,'content-type')) &&
     !req.headersDistinct['content-encoding'],'JSON_REQUIRED')
   const chunks = []
   let bytes = 0
   for await (const chunk of req.iterator({destroyOnReturn:false})) {
     bytes += chunk.length
-    check(bytes<=4096,'BODY_TOO_LARGE')
+    check(bytes<=maxBytes,'BODY_TOO_LARGE')
     chunks.push(chunk)
   }
   let data
@@ -111,7 +124,19 @@ function operator(machine,dispatch,incidents) {
     }
     return {ok:true}
   }
-  return {status,act}
+  async function writeTool(action,{operationId,args,...extra}) {
+    check(!Object.keys(extra).length && args && typeof args==='object' && !Array.isArray(args))
+    let ref = 'host.catalog.'+action
+    if (action==='import') {
+      check(!Object.hasOwn(args,'action'))
+      ref = 'host.catalog.edit'
+      args = {...args,action:'import'}
+    }
+    const result = await dispatch('capabilities.run',{ref,args,target:machine,operationId})
+    const receipt = await read('host.operation.status',{operationId})
+    return {result,receipt}
+  }
+  return {status,act,writeTool}
 }
 
 export async function startConsole(options) {
@@ -135,15 +160,28 @@ export async function startConsole(options) {
       }
       const reads = configReads.get(req.url)
       const writes = configWrites.get(req.url)
+      const toolboxRead = toolboxReads.get(req.url)
+      const toolboxQuery = toolboxQueries.get(req.url)
+      const toolboxWrite = req.url==='/api/toolbox/action'
+      const toolboxImport = req.url==='/api/toolbox/import'
       const existing = legacyPaths.has(req.url)
-      check(reads || writes || existing,'NOT_FOUND')
+      check(reads || writes || existing || toolboxRead || toolboxQuery || toolboxWrite || toolboxImport,'NOT_FOUND')
       const reading = req.method==='GET'
-      check(reading ? reads : req.method==='POST' && (writes || existing),'METHOD_NOT_ALLOWED')
+      check(reading ? reads || toolboxRead : req.method==='POST' &&
+        (writes || existing || toolboxQuery || toolboxWrite || toolboxImport),'METHOD_NOT_ALLOWED')
       if (!reading || req.headersDistinct.origin) check(single(req,'origin')==='http://'+host,'FORBIDDEN')
       const credentials = Buffer.from(single(req,'authorization'))
       check(credentials.length===auth.length && timingSafeEqual(credentials,auth),'UNAUTHORIZED')
-      if (reading) return json(res,200,app.settings.config[reads]())
-      const data = await body(req)
+      if (reading) return json(res,200,toolboxRead ? await app.toolbox[toolboxRead]() : app.settings.config[reads]())
+      const manifest = toolboxImport || toolboxQuery==='previewImport'
+      const data = await body(req,manifest ? manifestBodyLimit : toolboxQuery || toolboxWrite ? toolboxBodyLimit : undefined)
+      if (toolboxQuery) return json(res,200,await app.toolbox[toolboxQuery](data))
+      if (toolboxImport) return json(res,200,await api.writeTool('import',data))
+      if (toolboxWrite) {
+        const {action,...input} = data
+        check(toolboxWrites.has(action))
+        return json(res,200,await api.writeTool(action,input))
+      }
       if (writes) return json(res,200,app.settings.config[writes](data))
       if (req.url==='/api/status') {
         check(!Object.keys(data).length)

@@ -1,5 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,7 +26,7 @@ function stores(t) {
     handles.push(db)
     return db
   }
-  return { a:open('Atlas-7'), b:open('Borealis_2'), open, file:path('Atlas-7') }
+  return { a:open('Atlas-7'), b:open('Borealis_2'), open, file:path('Atlas-7'), peerFile:path('Borealis_2') }
 }
 const send = (a,b) => b.merge(JSON.parse(JSON.stringify(a.exportChanges())))
 const rejects = (fn,code) => assert.throws(fn, {code})
@@ -49,6 +51,7 @@ test('durable WAL, revision checks, rebuildable FTS5, ranked enabled results', t
   const raw = new DatabaseSync(file)
   assert.equal(raw.prepare('PRAGMA journal_mode').get().journal_mode,'wal')
   assert.ok(raw.prepare("SELECT 1 FROM sqlite_master WHERE sql LIKE '%USING fts5%'").get())
+  raw.exec('DROP TABLE discovery')
   raw.close()
   const reopened = open('Atlas-7')
   assert.deepEqual(reopened.get(tool.id),edited)
@@ -164,6 +167,8 @@ test('branch inspection exposes both choices and only a current conflict token c
   const {revision,enabled,deleted,conflict,...definition} = branches.find(row => !row.deleted)
   rejects(() => restored.resolve(tool.id,revision,definition),'STALE_REVISION')
   const token = restored.get(tool.id).revision
+  assert.deepEqual(restored.inspect(tool.id,token),restored.get(tool.id))
+  assert.deepEqual(restored.inspect(tool.id,edit.revision),edit)
   const result = restored.resolve(tool.id,token,definition)
   send(restored,a)
   a.merge(stale)
@@ -273,3 +278,238 @@ test('a checksummed import cannot use a deleted parent and its ancestor as a con
   rejects(() => b.merge(packet),'INVALID_IMPORT')
   assert.deepEqual(b.exportChanges(),before)
 })
+
+test('draft validation, revision history and diffs cover schema, tags and tombstones', t => {
+  const {a,open} = stores(t)
+  const first = a.put(tool)
+  const draft = {...tool,title:'Read a document',tags:['review','document'],inputSchema:{
+    type:'object',properties:{path:{type:'string'},options:{type:'array',items:{type:'integer'}}},
+    required:['path'],additionalProperties:false
+  }}
+  const clean = a.testDefinition(draft)
+  assert.deepEqual(clean,{...draft,tags:['document','review']})
+  assert.deepEqual(a.get(tool.id),first)
+  assert.equal(a.diff(tool.id,null,draft).changes.length,5)
+  const changes = [
+    {field:'title',before:tool.title,after:draft.title},
+    {field:'tags',before:null,after:clean.tags},
+    {field:'inputSchema',before:null,after:clean.inputSchema}
+  ]
+  assert.deepEqual(a.diff(tool.id,first.revision,draft),{
+    beforeRevision:first.revision,afterRevision:null,changes
+  })
+  const edited = a.put(draft,first.revision)
+  const removed = a.remove(tool.id,edited.revision)
+  a.close()
+  const reopened = open('Atlas-7')
+  assert.deepEqual(reopened.history(tool.id,{limit:1}),{
+    items:[{revision:removed.revision,parents:[edited.revision],enabled:false,deleted:true}],
+    nextOffset:1
+  })
+  const next = reopened.history(tool.id,{limit:2,offset:1})
+  assert.deepEqual(next.items.map(item=>item.revision),[edited.revision,first.revision])
+  assert.equal(next.nextOffset,null)
+  assert.deepEqual(reopened.inspect(tool.id),removed)
+  assert.deepEqual(reopened.inspect(tool.id,first.revision),first)
+  assert.equal(reopened.inspect(other.id,first.revision),null)
+  assert.deepEqual(reopened.diff(tool.id,first.revision,edited.revision),{
+    beforeRevision:first.revision,afterRevision:edited.revision,changes
+  })
+  assert.deepEqual(reopened.diff(tool.id,edited.revision,removed.revision).changes,[
+    {field:'enabled',before:true,after:false},{field:'deleted',before:false,after:true}
+  ])
+  rejects(() => reopened.history(tool.id,{limit:51}),'INVALID_PAGE')
+  rejects(() => reopened.diff(tool.id,'x',draft),'INVALID_REVISION')
+  rejects(() => reopened.diff(other.id,first.revision,draft),'REVISION_NOT_FOUND')
+  rejects(() => reopened.diff(tool.id,first.revision,other),'INVALID_DEFINITION')
+  rejects(() => reopened.testDefinition({...draft,handler:'shell.exec'}),'INVALID_DEFINITION')
+})
+
+test('editor manifest comments are scoped, revision-checked and share the receipt transaction', t => {
+  const {a,open} = stores(t)
+  const original = a.put(tool)
+  const protectedRow = a.put(other)
+  const protectedIds = new Set([other.id])
+  const base = a.editorManifest(protectedIds)
+  assert.equal(base.manifest.split('\n').length,1)
+  assert.equal(JSON.parse(base.manifest).id,tool.id)
+  const commented = '# ' + base.manifest
+  assert.deepEqual(a.previewEditorManifest(commented,protectedIds),{
+    revision:base.revision,changes:[{id:tool.id,before:true,after:false}]
+  })
+  const before = a.exportChanges()
+  for (const input of ['',a.exportManifest(),commented.replace(tool.title,'different title')]) {
+    rejects(() => a.applyEditorManifest(input,base.revision,protectedIds),'INVALID_MANIFEST')
+    assert.deepEqual(a.exportChanges(),before)
+  }
+  rejects(() => a.previewEditorManifest('é'.repeat(1024*1024+1),protectedIds),'MANIFEST_TOO_LARGE')
+  assert.throws(() => a.withClaim('failed',()=>{throw new Error('test signer failed')},
+    () => a.applyEditorManifest(commented,base.revision,protectedIds)),/test signer failed/)
+  assert.deepEqual(a.search('read'),[original])
+  assert.deepEqual(a.exportChanges(),before)
+  assert.equal(a.receipt('failed',()=>true),undefined)
+
+  const result = a.withClaim('comment',JSON.stringify,
+    () => a.applyEditorManifest(commented,base.revision,protectedIds))
+  assert.deepEqual(result,{changed:1})
+  assert.deepEqual(a.search('read'),[])
+  assert.deepEqual(a.get(other.id),protectedRow)
+  rejects(() => a.applyEditorManifest(commented,base.revision,protectedIds),'STALE_REVISION')
+
+  a.close()
+  const reopened = open('Atlas-7')
+  const verify = (value,mac) => JSON.stringify(value) === mac
+  assert.deepEqual(reopened.receipt('comment',verify),result)
+  assert.deepEqual(reopened.search('read'),[])
+  const disabled = reopened.editorManifest(protectedIds)
+  assert.equal(disabled.manifest.slice(0,2),'# ')
+  assert.deepEqual(reopened.applyEditorManifest(disabled.manifest.slice(2),disabled.revision,protectedIds),{changed:1})
+  assert.equal(reopened.search('read')[0].id,tool.id)
+})
+
+test('checksummed invalid definitions preserve existing history and the search index', t => {
+  const {a,b} = stores(t)
+  a.put(other)
+  const existing = b.put(tool)
+  const before = b.exportChanges()
+  const source = a.exportChanges()
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+  for (const invalid of [
+    {id:tool.id,title:tool.title,handler:tool.handler},
+    {...tool,handler:'shell.exec'},
+    {...tool,inputSchema:{properties:{path:{type:'invalid'}},type:'object'}},
+    {...tool,inputSchema:{properties:{path:4},type:'object'}},
+  ]) {
+    const body = {parents:[],definition:invalid,enabled:true,deleted:false}
+    const changes = [...source.changes,{revision:hash(body),...body}]
+    rejects(() => b.merge({version:1,changes,digest:hash(changes)}),'INVALID_IMPORT')
+    assert.deepEqual(b.exportChanges(),before)
+    assert.deepEqual(b.search('read'),[existing])
+    assert.deepEqual(b.search('hash'),[])
+  }
+  assert.equal(send(a,b),1)
+  assert.equal(b.search('hash')[0].id,other.id)
+})
+
+test('1,024-definition fixture keeps ranked parity after rebuild and an interrupted WAL rebuild',
+  {timeout:20000}, async t => {
+    let cleanupWorker
+    let raw
+    t.after(async () => {
+      try { await cleanupWorker?.() }
+      finally { if (raw?.isOpen) raw.close() }
+    })
+    const {a,b,open,file,peerFile} = stores(t)
+    const count = 1024
+    const fixture = Array.from({length:count},(_,i)=>({
+      id:'files.fixture_'+String(i).padStart(4,'0'),
+      title:['Legacyneedle','Disabledneedle','Retiredneedle','Quarantinedneedle'][i] ?? 'Fixture archive',
+      description:'Known fixture catalog record',handler:handlers[i%handlers.length],
+      tags:['quartz',i===0?'référence':'fixture']
+    }))
+    const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
+    const seeded = fixture.map(entry => {
+      const body = {parents:[],definition:a.testDefinition(entry),enabled:true,deleted:false}
+      return {revision:hash(body),...body}
+    })
+    assert.equal(a.merge({version:1,changes:seeded,digest:hash(seeded)}),count)
+    assert.equal(send(a,b),count)
+    const ready = a.put({...fixture[0],title:'Readyneedle'},seeded[0].revision)
+    a.setEnabled(fixture[1].id,false,seeded[1].revision)
+    a.remove(fixture[2].id,seeded[2].revision)
+    a.put({...fixture[3],title:'Quarantinedneedle A'},seeded[3].revision)
+    b.put({...fixture[3],title:'Quarantinedneedle B'},seeded[3].revision)
+    send(b,a)
+    send(a,b)
+    const expectedCount = count-3
+    const queries = ['readyneedle','fixture','quar','référence','legacyneedle',
+      'disabledneedle','retiredneedle','quarantinedneedle']
+    const results = db => queries.map(query=>db.search(query))
+    const startQuery = performance.now()
+    const baseline = results(a)
+    const queryMs = performance.now()-startQuery
+    assert.deepEqual(baseline[0],[ready])
+    assert.equal(baseline[1].length,3)
+    assert.equal(baseline[2].length,3)
+    assert.deepEqual(baseline[3],[ready])
+    assert.deepEqual(baseline.slice(4),[[],[],[],[]])
+    assert.deepEqual(results(b),baseline)
+    const history = a.exportChanges()
+    assert.deepEqual(b.exportChanges(),history)
+
+    const startRebuild = performance.now()
+    a.rebuildIndex()
+    const rebuildMs = performance.now()-startRebuild
+    const startRebuiltQuery = performance.now()
+    const rebuilt = results(a)
+    const rebuiltQueryMs = performance.now()-startRebuiltQuery
+    assert.deepEqual(rebuilt,baseline)
+    assert.deepEqual(a.exportChanges(),history)
+    raw = new DatabaseSync(file)
+    try {
+      const otherRaw = new DatabaseSync(peerFile)
+      try {
+        for (const db of [raw,otherRaw]) {
+          assert.equal(db.prepare('PRAGMA journal_mode').get().journal_mode,'wal')
+          assert.equal(db.prepare('SELECT count(*) AS count FROM discovery').get().count,expectedCount)
+        }
+      } finally { otherRaw.close() }
+
+      // Leave a committed stale index on one twin. Interrupt the real startup
+      // rebuild after it inserts all rows and before it can commit.
+      raw.prepare('DELETE FROM discovery WHERE tool=?').run(ready.id)
+      assert.deepEqual(a.search('readyneedle'),[])
+      assert.deepEqual(b.search('readyneedle'),[ready])
+      const catalogUrl = new URL('../src/catalog.mjs',import.meta.url).href
+      const source = [
+        "import { writeSync } from 'node:fs'",
+        "import { DatabaseSync } from 'node:sqlite'",
+        'const exec = DatabaseSync.prototype.exec',
+        "DatabaseSync.prototype.exec = function (sql) {",
+        "  if (sql === 'COMMIT') {",
+        "    const {count} = this.prepare('SELECT count(*) AS count FROM discovery').get()",
+        "    writeSync(1,String(count)+'\\n')",
+        "    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0)",
+        "  }",
+        "  return exec.call(this,sql)",
+        "}",
+        'const {Catalog} = await import('+JSON.stringify(catalogUrl)+')',
+        'new Catalog(process.argv[1],process.argv[2],process.argv.slice(3))'
+      ].join('\n')
+      const child = spawn(process.execPath,['--input-type=module','--eval',source,file,'Atlas-7',...handlers],
+        {stdio:['ignore','pipe','inherit']})
+      const closed = once(child,'close')
+      cleanupWorker = async () => {
+        if (!child.killed && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        await closed
+      }
+      try {
+        const observed = await Promise.race([
+          once(child.stdout,'data',{signal:t.signal}).then(([buffer])=>buffer.toString('utf8').trim()),
+          closed.then(()=>assert.fail('Rebuild worker exited before the commit barrier'))
+        ])
+        assert.equal(Number(observed),expectedCount)
+        assert.equal(raw.prepare('SELECT count(*) AS count FROM discovery').get().count,expectedCount-1)
+        assert.ok(child.kill('SIGKILL'))
+        const [exitCode,signal] = await closed
+        assert.ok(signal === 'SIGKILL' ||
+          (process.platform === 'win32' && exitCode !== null && exitCode !== 0))
+      } finally {
+        await cleanupWorker()
+      }
+      assert.equal(raw.prepare('SELECT count(*) AS count FROM discovery').get().count,expectedCount-1)
+      assert.deepEqual(a.exportChanges(),history)
+    } finally { if (raw.isOpen) raw.close() }
+
+    a.close()
+    const startRecovery = performance.now()
+    const recovered = open('Atlas-7')
+    const recoveryMs = performance.now()-startRecovery
+    assert.deepEqual(results(recovered),baseline)
+    assert.deepEqual(recovered.exportChanges(),history)
+    assert.deepEqual(recovered.list(),b.list())
+    t.diagnostic('Fixture '+count+' definitions, '+expectedCount+' indexed. '+
+      'Eight queries '+queryMs.toFixed(2)+' ms before and '+rebuiltQueryMs.toFixed(2)+' ms after. '+
+      'Rebuild '+rebuildMs.toFixed(2)+' ms, '+
+      'reopen and recover '+recoveryMs.toFixed(2)+' ms.')
+  })

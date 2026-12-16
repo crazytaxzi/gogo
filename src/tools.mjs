@@ -8,6 +8,13 @@ const digest = data => createHash('sha256').update(data).digest('hex')
 const random = () => randomBytes(16).toString('hex')
 function fail(code) { throw Object.assign(new Error(code), {code}) }
 
+// Only a guard in the read-only preparation phase may finalize a failed write.
+export class FileGuardRefusal extends Error {
+  constructor(code) { super(code); this.code=code }
+}
+const guardCodes=new Set(['INVALID_INPUT','UNSAFE_PATH','NOT_FILE','FILE_TOO_LARGE','HASH_MISMATCH',
+  'NO_CHANGE','INVALID_UTF8','UNSAFE_STAGE','UNSAFE_TARGET','EEXIST','ENOENT','ENOTDIR','EACCES','EPERM'])
+
 const string = (maxLength, minLength=1) => ({type:'string',minLength,maxLength})
 const integer = (maximum,minimum=1) => ({type:'integer',minimum,maximum})
 const path = {...string(4096), description:'Absolute local path without symlinks'}
@@ -47,11 +54,18 @@ function checkPath(name,allowMissing) {
 function tool(id,title,description,properties,required,action,readOnly=true) {
   const inputSchema={type:'object',properties,required,additionalProperties:false}
   return {id,title,description,handler:id,inputSchema,readOnly,async invoke(args,context) {
+    let perform
     try {
       validate(args,inputSchema,id==='file.discard' || id==='file.recover')
-      return id==='file.stage'?action(args,context?.nonce):action(args)
+      if (id==='directory.list' || id==='file.search') return action(args,context?.protectedPath)
+      if (readOnly) return action(args)
+      // Write handlers prepare synchronously and return the first mutating step.
+      perform=(id==='file.stage' || id==='file.recover')?action(args,context?.nonce):action(args)
+      return perform()
     } catch (err) {
-      fail(/^[A-Z][A-Z0-9_]*$/.test(err?.code) ? err.code : 'IO_ERROR')
+      const code=/^[A-Z][A-Z0-9_]*$/.test(err?.code) ? err.code : 'IO_ERROR'
+      if (!readOnly && !perform && guardCodes.has(code)) throw new FileGuardRefusal(code)
+      fail(code)
     }
   }}
 }
@@ -119,7 +133,7 @@ function hash({path}) {
   })
 }
 
-function walk({path,query,limit=50}) {
+function walk({path,query,limit=50},protectedPath) {
   const queue=[path], results=[]
   let scanned=0, skipped=0
   const result=truncated=>({[query?'matches':'entries']:results,truncated,scanned,skipped})
@@ -135,6 +149,7 @@ function walk({path,query,limit=50}) {
         const full=join(current,entry.name)
         if (query && entry.isDirectory()) queue.push(full)
         if (query && !entry.name.toLowerCase().includes(query.toLowerCase())) continue
+        if (protectedPath?.(full)) continue
         if (results.length===limit) return result(true)
         results.push({name:entry.name,path:full,type:kind(entry)})
       }
@@ -180,16 +195,18 @@ function stage({path,content,expectedSha256},nonce=random()) {
   const summary=diff(decode(data),content)
   const folder=location(path,nonce)
   const stageId=nonce+expectedSha256+binding(path,expectedSha256,sha256,nonce)
-  fs.mkdirSync(folder,{mode:0o700})
-  try {
-    save(join(folder,'original'),data)
-    save(join(folder,'candidate'),candidate)
-    snapshot(join(folder,'candidate'),sha256)
-    snapshot(join(folder,'original'),expectedSha256)
-    return {stageId,expectedSha256,sha256,diff:summary}
-  } catch (err) {
-    fs.rmSync(folder,{recursive:true,force:true})
-    throw err
+  return ()=>{
+    fs.mkdirSync(folder,{mode:0o700})
+    try {
+      save(join(folder,'original'),data)
+      save(join(folder,'candidate'),candidate)
+      snapshot(join(folder,'candidate'),sha256)
+      snapshot(join(folder,'original'),expectedSha256)
+      return {stageId,expectedSha256,sha256,diff:summary}
+    } catch (err) {
+      fs.rmSync(folder,{recursive:true,force:true})
+      throw err
+    }
   }
 }
 
@@ -197,6 +214,13 @@ function stage({path,content,expectedSha256},nonce=random()) {
 // writable descriptor can continue editing them after installation.
 function heldName(folder,stat,expected) {
   return 'held-'+digest(JSON.stringify([folder,stat.dev,stat.ino,expected]))
+}
+function replacementTarget(path,expected) {
+  const {stat}=snapshot(path,expected)
+  if (stat.nlink!==1 || (stat.mode & 0o7000) || (process.getuid && stat.uid!==process.getuid()))
+    fail('UNSAFE_TARGET')
+  fs.accessSync(path,fs.constants.W_OK)
+  return stat
 }
 function replace(path,folder,data,expected,next) {
   const tmp=join(folder,random())
@@ -206,11 +230,8 @@ function replace(path,folder,data,expected,next) {
     const probe=join(folder,random())
     fs.linkSync(tmp,probe)
     fs.unlinkSync(probe)
-    const {stat}=snapshot(path,expected)
-    if (stat.nlink!==1 || (stat.mode & 0o7000) ||
-        (process.getuid && (stat.uid!==process.getuid() || stat.gid!==fs.statSync(tmp).gid)))
-      fail('UNSAFE_TARGET')
-    fs.accessSync(path,fs.constants.W_OK)
+    const stat=replacementTarget(path,expected)
+    if (process.getuid && stat.gid!==fs.statSync(tmp).gid) fail('UNSAFE_TARGET')
     fs.chmodSync(tmp,stat.mode & 0o777)
     const held=join(folder,'held-'+random())
     // The target is briefly absent. No rename ever replaces a live target.
@@ -246,16 +267,21 @@ function commit({path,stageId,expectedSha256,sha256},undo=false) {
   const old=snapshot(join(folder,'original'),original).data
   const edited=snapshot(join(folder,'candidate'),candidate).data
   const next=undo?original:candidate
-  replace(path,folder,undo?old:edited,expectedSha256,next)
-  try { snapshot(path,next) }
-  catch {
-    try {
-      replace(path,folder,undo?edited:old,next,expectedSha256)
-      snapshot(path,expectedSha256)
-    } catch { fail('RECOVERY_REQUIRED') }
-    fail('VERIFY_FAILED_RESTORED')
+  // Reject a stale target before creating a temporary file. replace checks again
+  // immediately before the move so a concurrent edit is still detected.
+  replacementTarget(path,expectedSha256)
+  return ()=>{
+    replace(path,folder,undo?old:edited,expectedSha256,next)
+    try { snapshot(path,next) }
+    catch {
+      try {
+        replace(path,folder,undo?edited:old,next,expectedSha256)
+        snapshot(path,expectedSha256)
+      } catch { fail('RECOVERY_REQUIRED') }
+      fail('VERIFY_FAILED_RESTORED')
+    }
+    return {sha256:next,rolledBack:undo}
   }
-  return {sha256:next,rolledBack:undo}
 }
 
 function verifiedStage({path,stageId}) {
@@ -277,7 +303,19 @@ function verifiedStage({path,stageId}) {
   return {folder,entries,old,edited,original,candidate,data}
 }
 
-function recover(args) {
+// Read both identities from open descriptors without rounding Windows file IDs.
+function verifyRecoveryLink(proof,path,original) {
+  file(proof,proofFd=>file(path,(targetFd,stat)=>{
+    const source=fs.fstatSync(proofFd,{bigint:true}), target=fs.fstatSync(targetFd,{bigint:true})
+    if (!source.ino || source.dev!==target.dev || source.ino!==target.ino ||
+        target.nlink!==2n || stat.size>maxEdit) fail('OPERATION_UNKNOWN')
+    const data=bytes(targetFd,0,stat.size)
+    if (data.length!==stat.size || digest(data)!==original) fail('OPERATION_UNKNOWN')
+  }))
+}
+const recoveryProof=(folder,nonce)=>join(folder,'recovery-'+nonce)
+
+function recover(args,nonce) {
   const {path}=args
   if (fs.lstatSync(path,{throwIfNoEntry:false})) fail('EEXIST')
   const {folder,entries,original,candidate,data}=verifiedStage(args)
@@ -290,17 +328,24 @@ function recover(args) {
   // Interrupted apply holds original bytes. Interrupted rollback holds candidate bytes.
   const moved=file(displaced,fd=>digest(bytes(fd,0,stat.size)))
   if (moved!==original && moved!==candidate) fail('HASH_MISMATCH')
-  const tmp=join(folder,random())
-  save(tmp,data)
-  try {
-    snapshot(tmp,original)
-    if (process.getuid && fs.statSync(tmp).gid!==stat.gid) fail('UNSAFE_STAGE')
-    fs.chmodSync(tmp,stat.mode & 0o777)
-    fs.linkSync(tmp,path)
-    try { snapshot(path,original) }
-    catch { fail('RECOVERY_REQUIRED') }
-  } finally { fs.unlinkSync(tmp) }
-  return {recovered:true,sha256:original,stageReviewRequired:true}
+  // The exclusive source name binds the two links to this operation's durable nonce.
+  const tmp=nonce?recoveryProof(folder,nonce):join(folder,random())
+  return ()=>{
+    save(tmp,data)
+    let linked=false
+    try {
+      snapshot(tmp,original)
+      if (process.getuid && fs.statSync(tmp).gid!==stat.gid) fail('UNSAFE_STAGE')
+      fs.chmodSync(tmp,stat.mode & 0o777)
+      fs.linkSync(tmp,path)
+      linked=true
+      try { verifyRecoveryLink(tmp,path,original) }
+      catch { fail('RECOVERY_REQUIRED') }
+    } finally {
+      if (!nonce || !linked) fs.unlinkSync(tmp)
+    }
+    return {recovered:true,sha256:original,stageReviewRequired:true}
+  }
 }
 
 function discard(args) {
@@ -316,11 +361,13 @@ function discard(args) {
     if (!expected) fail('UNSAFE_STAGE')
     snapshot(staged,expected)
   }
-  for (const name of held) fs.unlinkSync(join(folder,name))
-  fs.unlinkSync(edited)
-  fs.unlinkSync(old)
-  fs.rmdirSync(folder)
-  return {discarded:true}
+  return ()=>{
+    for (const name of held) fs.unlinkSync(join(folder,name))
+    fs.unlinkSync(edited)
+    fs.unlinkSync(old)
+    fs.rmdirSync(folder)
+    return {discarded:true}
+  }
 }
 
 // Capture only evidence needed to distinguish the intended transition from a
@@ -354,7 +401,7 @@ export function filePostcondition({handler:id,request:{args},nonce,precondition}
   }
   const stage=verifiedStage(args)
   if (id==='file.recover' && precondition?.missing) {
-    snapshot(args.path,stage.original)
+    verifyRecoveryLink(recoveryProof(stage.folder,nonce),args.path,stage.original)
     return {recovered:true,sha256:stage.original,stageReviewRequired:true}
   }
   if (['file.apply','file.rollback'].includes(id) && stage.entries.includes(precondition?.held)) {
@@ -366,6 +413,18 @@ export function filePostcondition({handler:id,request:{args},nonce,precondition}
     return {sha256:next,rolledBack:undo}
   }
   fail('OPERATION_UNKNOWN')
+}
+
+// The outcome is already durable. A changed target or stage requires manual review.
+export function releaseRecoveryProof(intent) {
+  if (intent?.handler!=='file.recover') return
+  try {
+    const {args}=intent.request
+    checkPath(args.path,false)
+    const stage=verifiedStage(args), proof=recoveryProof(stage.folder,intent.nonce)
+    verifyRecoveryLink(proof,args.path,stage.original)
+    fs.unlinkSync(proof)
+  } catch { /* Leave unverified evidence in the retained stage. */ }
 }
 
 export const tools=[

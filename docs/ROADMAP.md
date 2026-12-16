@@ -6,7 +6,11 @@ This repository is an engineering checkpoint. The native and browser consoles sh
 
 **B04 source checkpoint passed.** Setup and both consoles share a versioned configuration with validated edits, a portable export, last-good restore, reconnect notices and reviewed recovery procedures pinned to new incidents.
 
-**B05 source checkpoint passed.** Durable claims, authenticated receipts and writer fencing passed source verification. The suite passed 133 tests with one expected POSIX-only skip on Windows. Packaged broker and stdio replay passed in both MCP profiles. Isolated restore tests covered an older state tree with the latest witness retained and a state tree whose enrolled witness was unavailable. A coordinated rollback of both histories remains unsafe until independent retention is proven.
+**B05 source checkpoint passed.** Durable claims, authenticated receipts and writer fencing passed source verification. Packaged broker and stdio replay passed in both MCP profiles at the source checkpoint. Source tests also cover replay of verified preflight refusals and preservation of evidence after an interrupted recovery or discard. Isolated restore tests covered an older state tree with the latest witness retained and a state tree whose enrolled witness was unavailable. A coordinated rollback of both histories remains unsafe until independent retention is proven.
+
+**D02 source checkpoint passed.** The local toolbox passed revision-aware edit and test, atomic comment-based enablement, invalid import rejection and interrupted index rebuild checks. Ranked FTS5 results and committed history matched after interrupted rebuilds on two Windows PCs. See [local toolbox](Toolbox.md).
+
+**C05 source checkpoint passed for native file rehearsal.** The [file verifier](Rehearsal.md) passed independently on two physical Windows PCs with disposable NTFS fixtures and verified cleanup. The source tests also cover file staging, apply, rollback and interrupted recovery. Other provider effects remain live-only until qualified.
 
 Installed qualification continues in C01 and J03. See [verification](TESTING.md) and [write safety](WriteSafety.md).
 
@@ -16,12 +20,10 @@ Installed qualification continues in C01 and J03. See [verification](TESTING.md)
 - [ ] **C02** — Verify installed service startup before sign-in, controlled stop, reboot, fault and restart on both hosts. Exercise missing peer, internet loss and logout.
 - [ ] **C03** — Restore the intended standard-user bridge after login, crashes and user switching. Check lock, unlock, logout, wrong-session rejection and a harmless real desktop action without stealing focus.
 - [ ] **C04** — Implement signed updates, interrupted setup recovery, repair, offline rollback and removal. Preserve settings, owner data and newer edits.
-- [ ] **C05** — Provide native rehearsal with isolated copies, diffs, hashes, target rechecks, verified recovery and clear treatment of live-only effects.
 
 ## Capabilities, routing and continuity
 
-- [ ] **D01** — Qualify both MCP profiles and discovery methods. Verify handshake, ranked ready search, pagination, schema revisions, explicit write mode and actionable diagnostics.
-- [ ] **D02** — Complete local toolbox management. Verify SQLite WAL, FTS5 rebuilds, definition editing, reversible disablement, transactional imports and recovery.
+- [ ] **D01** — Qualify owner parity across clients, both MCP profiles and discovery paths. Local source checks cover handshake, ranked ready search, pagination, schema revisions, explicit write mode and actionable unavailable diagnostics.
 - [ ] **D03** — Add persistent jobs, bounded queues, progress, cancellation and worker recovery. Prove that jobs and retries preserve responsiveness and avoid repeating effects.
 - [ ] **D04** — Qualify supported native file, process, service, network, development and media workflows with observable effects and recovery.
 - [ ] **D05** — Qualify Chrome and Firefox in managed and signed-in sessions, including navigation, scoped reads, input, transfers, recording, replay and stale references.

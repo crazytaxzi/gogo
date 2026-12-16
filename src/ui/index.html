@@ -135,7 +135,63 @@
       <small id="observed"></small>
     </section>
     <section id="tools" hidden>
-      <div class="bar"><h2 id="toolsTitle"></h2><input id="search" type="search" placeholder="Search tools" aria-label="Search tools"></div>
+      <div class="bar"><h2 id="toolsTitle"></h2><input id="search" type="search" placeholder="Search tools" aria-label="Search tools"><button type="button" id="newTool">New tool</button></div>
+      <p id="toolMachine"></p>
+      <p id="toolMessage" role="status"></p>
+      <section id="toolEditor" hidden aria-labelledby="toolHeading">
+        <div class="bar"><h3 id="toolHeading" tabindex="-1"></h3><button type="button" id="closeTool">Close editor</button></div>
+        <p id="toolRevision"></p>
+        <div id="toolHistory" hidden>
+          <label for="toolVersion">View saved revision</label>
+          <select id="toolVersion"></select>
+          <button type="button" id="moreToolVersions" hidden>Load older revisions</button>
+          <button type="button" id="compareVersion">Compare with current</button>
+          <button type="button" id="chooseBranch" hidden>Review conflict resolution</button>
+        </div>
+        <form id="toolDefinition">
+          <div class="tool-fields">
+            <label for="toolId">Tool ID</label><input id="toolId" required maxlength="160" autocomplete="off" spellcheck="false">
+            <label for="toolTitle">Title</label><input id="toolTitle" required maxlength="256">
+            <label for="toolDescription">Description</label><textarea id="toolDescription" required maxlength="8192" rows="4"></textarea>
+            <label for="toolHandler">Registered handler</label><select id="toolHandler"></select>
+            <label for="toolTags">Tags (JSON array of strings)</label><textarea id="toolTags" rows="3" maxlength="32768" spellcheck="false"></textarea>
+          </div>
+          <details id="toolSchema"><summary>Input schema</summary><pre id="toolSchemaText"></pre></details>
+          <div class="tool-actions">
+            <button type="submit" id="reviewTool">Review definition</button>
+            <button type="button" id="reloadTool">Reload saved revision</button>
+          </div>
+        </form>
+        <div id="toolLifecycle" class="tool-actions" hidden>
+          <button type="button" id="disableTool">Comment-disable</button>
+          <button type="button" id="enableTool">Restore enablement</button>
+          <button type="button" id="deleteTool">Review deletion</button>
+        </div>
+        <form id="toolTest" hidden>
+          <label for="toolArgs">Test arguments (JSON object)</label>
+          <textarea id="toolArgs" rows="4" maxlength="16384" spellcheck="false">{}</textarea>
+          <button type="submit" id="runToolTest">Test saved read-only revision</button>
+        </form>
+        <p id="toolTestNotice" hidden></p>
+        <pre id="toolTestResult" tabindex="0" hidden></pre>
+        <pre id="toolComparison" tabindex="0" hidden></pre>
+      </section>
+      <section id="toolReview" hidden aria-labelledby="toolReviewHeading">
+        <h4 id="toolReviewHeading" tabindex="-1"></h4>
+        <pre id="toolChanges" tabindex="0"></pre>
+        <div class="tool-actions">
+          <button type="button" id="applyTool">Apply reviewed change</button>
+          <button type="button" id="cancelToolReview">Cancel review</button>
+        </div>
+      </section>
+      <section id="toolTransfer" aria-labelledby="toolTransferHeading">
+        <h3 id="toolTransferHeading">Toolbox manifest</h3>
+        <div class="tool-actions">
+          <button type="button" id="exportToolbox">Export toolbox</button>
+          <label for="importToolbox">Choose a manifest for review</label>
+          <input id="importToolbox" type="file">
+        </div>
+      </section>
       <div id="catalog"></div>
     </section>
     <section id="settings" hidden aria-labelledby="settingsHeading">

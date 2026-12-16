@@ -2,7 +2,7 @@
 
 A local Model Context Protocol worker, searchable tool catalog and Windows Control Center for a two-PC setup. The engine records write receipts, stages reversible edits and tracks incidents. This repository contains the **Revision 6 engineering checkpoint**.
 
-**Release status — source only.** The remaining release gates include a qualified installer, unattended Windows service startup, authenticated public routes and automatic two-PC recovery. Use disposable state and a trusted local client. See the [delivery gates](docs/ROADMAP.md) before evaluating deployment.
+**Release status — source only.** There is no signed installer. Unattended Windows service startup, authenticated public routes and automatic two-PC recovery remain release gates. Use disposable state and a trusted local client. See the [delivery gates](docs/ROADMAP.md) before evaluating deployment.
 
 ## First local check
 
@@ -46,13 +46,13 @@ To connect an MCP client, launch the following command as its stdio child with t
 node src/main.mjs --machine Node-A --state "$state"
 ```
 
-The worker waits for input. See the [message sequence and tool inventory](docs/INTERFACES.md) for a complete read-only example.
+The worker waits for input. Both MCP profiles expose the same discovery and diagnostics, including a reason, observation freshness and a next action for unavailable calls. See the [message sequence and tool inventory](docs/INTERFACES.md) for a read-only example.
 
 ## Configuration and recovery
 
 Setup and both consoles use the same versioned configuration. Recovery changes require explicit review. An open incident keeps its original procedure. [Configuration and recovery](docs/Configuration.md) explains setup, validation and portable import and export. Exports omit credentials, provider references and the endpoint.
 
-Each installation records writes in a separate SQLite file called a witness. **Keep the latest witness outside any backup you roll back.** Restoring the history alongside the data can allow a write to happen twice. See [Write safety](docs/WriteSafety.md) before restoring retained state.
+Each installation records writes in a separate SQLite file called a witness. **Retain the latest witness independently of any data snapshot you may restore.** Rolling back both histories together can conceal a completed write. See [Write safety](docs/WriteSafety.md) before restoring retained state.
 
 For disposable examples, stop all processes using the state directory. Remove only that test directory and its matching sibling file `<state-directory>.write-witness.sqlite`. Preserve the witness for every installation you intend to keep.
 
@@ -60,8 +60,8 @@ For disposable examples, stop all processes using the state directory. Remove on
 
 | Component | Current boundary |
 | --- | --- |
-| Catalog | SQLite full-text search, revisions, enablement, local handler bindings and conflict resolution |
-| File operations | Metadata, byte ranges, hashes, directory search, staged edits, rollback and interrupted move recovery |
+| Catalog | Local SQLite WAL, rebuildable full-text search, revision-aware editing and testing, comment-based enablement and conflict resolution |
+| File operations | Metadata, byte ranges, hashes, directory search, native staged-file rehearsal, rollback and interrupted move recovery |
 | Continuity | Local receipts, retry conflict detection and consistency checks. An entire-machine rollback still requires independent evidence. |
 | Incident handling | Local observations, durable operator decisions and a queued outcome journal. Independent automated repair remains a release requirement. |
 | Windows | Native WPF desktop, packaged Node worker and same-identity broker. The native build requires the .NET 10 SDK and Windows Desktop Runtime. |
@@ -71,6 +71,8 @@ For disposable examples, stop all processes using the state directory. Remove on
 
 - [Architecture and state](docs/ARCHITECTURE.md) explains process lifetimes, trust boundaries and storage.
 - [MCP reference](docs/INTERFACES.md) covers both profiles, request examples, handler inputs and file recovery.
+- [Local toolbox](docs/Toolbox.md) covers the catalog editor, comment-based enablement and index rebuild checks.
+- [Native file rehearsal](docs/Rehearsal.md) covers file staging, recovery and live effects.
 - [Build and verification](docs/TESTING.md) covers explicit test commands, Windows builds, replay checks and troubleshooting.
 - [Remaining work](docs/ROADMAP.md) lists the remaining work and acceptance checks.
 - [Contributing](CONTRIBUTING.md) and [security](SECURITY.md) cover change review and responsible reporting.

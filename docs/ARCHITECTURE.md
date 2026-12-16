@@ -28,11 +28,11 @@ The packaged worker can read the latest observation through a separate, per-inst
 ## From a request to a result
 
 1. [Framing](../src/main.mjs) bounds each input line to 8 MiB. [Protocol handling](../src/protocol.mjs) negotiates the profile and validates the MCP envelope.
-2. [Application dispatch](../src/app.mjs) checks the selected mode, target and arguments. Search returns catalog matches. Description supplies the handler schema. Read and run have different access checks.
-3. The [catalog](../src/catalog.mjs) maps a definition to an available handler. Editing a definition cannot inject new executable code. Disabled and conflicting definitions stay out of ordinary search.
+2. [Application dispatch](../src/app.mjs) checks the selected mode, target and arguments. The legacy and direct discovery paths share the same tool definitions and handler schemas. Search defaults to three ranked ready matches. An unavailable call reports the reason, known machine, observation freshness and next action without exposing internal errors.
+3. The [catalog](../src/catalog.mjs) maps a definition to a registered handler. The [local toolbox](Toolbox.md) reviews changes against the current revision and tests saved read-only definitions with ordinary handler checks. Its full-text index derives from ready definitions and is rebuilt transactionally. Disabled and conflicting definitions stay out of ordinary search.
 4. A mutation requires an operation ID and an explicit installation ID. [Operations](../src/operations.mjs) records the request digest and claim. [Continuity](../src/continuity.mjs) checks the independent write witness and reserves the operation before dispatch. Stale writer generations cannot dispatch new effects.
 
-5. A matching completed request replays its verified outcome. Reuse of the same ID with different input is a conflict. Catalog and incident mutations store authenticated provider receipts transactionally with their changes. File operations reconcile from recorded intent, preconditions and verified filesystem evidence. An uncertain outcome blocks a retry until the receipt and actual target can support reconciliation.
+5. A matching completed request replays its verified outcome. Reuse of the same ID with different input is a conflict. Catalog and incident mutations store authenticated provider receipts transactionally with their changes. File operations reconcile from recorded intent, preconditions and verified filesystem evidence. Verified refusals replay under their original ID. When recovery or discard may already have changed a file, an ambiguous outcome requires reconciliation from retained evidence. See [write safety](WriteSafety.md) and [native file rehearsal](Rehearsal.md).
 
 ## Durable state
 
