@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>Sentionce.Twin</AssemblyName>
+    <DefineConstants Condition="'$(TwinQA)' == 'true'">$(DefineConstants);TWIN_QA</DefineConstants>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="Smoke.cs" Condition="'$(TwinQA)' != 'true'" />
+    <Content Include="incident-fixture.mjs" Condition="'$(TwinQA)' == 'true'"
+             Link="desktop\incident-fixture.mjs" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" />
+    <None Remove="incident-fixture.mjs" />
+  </ItemGroup>
+  <Import Project="..\build\Runtime.targets" />
+  <Target Name="RequireConsole" BeforeTargets="PrepareForBuild">
+    <Error Condition="'$(IncludeConsole)' != 'true'" Text="The desktop requires IncludeConsole=true." />
+  </Target>
+  <Target Name="BlockQAPublish" BeforeTargets="PrepareForPublish;ComputeFilesToPublish;Publish"
+          Condition="'$(TwinQA)' == 'true'">
+    <Error Text="TwinQA builds cannot be published. Build the ordinary desktop with TwinQA=false." />
+  </Target>
+  <!-- A skipped build can reuse a QA binary even when TwinQA is omitted. -->
+  <Target Name="RequireDesktopPublishBuild" BeforeTargets="PrepareForPublish;ComputeFilesToPublish;Publish"
+          Condition="'$(NoBuild)' == 'true'">
+    <Error Text="Desktop publish requires a build. Use --no-restore instead of --no-build after restoring." />
+  </Target>
+</Project>

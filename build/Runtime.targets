@@ -1,0 +1,36 @@
+<Project>
+  <PropertyGroup>
+    <NodeRuntime Condition="'$(NodeRuntime)' == ''">$(ProgramFiles)\nodejs\node.exe</NodeRuntime>
+    <IncludeConsole Condition="'$(IncludeConsole)' == ''">true</IncludeConsole>
+    <TwinSrc>$(MSBuildThisFileDirectory)..\src</TwinSrc>
+  </PropertyGroup>
+
+  <!-- Only reviewed runtime inputs may be copied. Keep development and QA files out. -->
+  <ItemGroup>
+    <TwinModule Include="$(TwinSrc)\app.mjs" />
+    <TwinModule Include="$(TwinSrc)\catalog.mjs" />
+    <TwinModule Include="$(TwinSrc)\check.mjs" />
+    <TwinModule Include="$(TwinSrc)\continuity.mjs" />
+    <TwinModule Include="$(TwinSrc)\incidents.mjs" />
+    <TwinModule Include="$(TwinSrc)\link.mjs" />
+    <TwinModule Include="$(TwinSrc)\main.mjs" />
+    <TwinModule Include="$(TwinSrc)\operations.mjs" />
+    <TwinModule Include="$(TwinSrc)\peer.mjs" />
+    <TwinModule Include="$(TwinSrc)\protocol.mjs" />
+    <TwinModule Include="$(TwinSrc)\tools.mjs" />
+    <TwinModule Include="$(TwinSrc)\console.mjs" Condition="'$(IncludeConsole)' == 'true'" />
+    <TwinPayload Include="$(NodeRuntime)" Link="runtime\node.exe" />
+    <TwinPayload Include="@(TwinModule)" Link="src\%(Filename)%(Extension)" />
+    <TwinPayload Include="$(TwinSrc)\ui\index.html;$(TwinSrc)\ui\console.js;$(TwinSrc)\ui\style.css"
+                 Link="src\ui\%(Filename)%(Extension)" Condition="'$(IncludeConsole)' == 'true'" />
+    <Content Include="@(TwinPayload)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <!-- An explicit runtime override may have an older timestamp than the previous binary. -->
+    <Content Update="$(NodeRuntime)" CopyToOutputDirectory="Always" CopyToPublishDirectory="Always" />
+    <AssemblyMetadata Include="TwinDependencies" Value="@(TwinPayload->'%(Link)', '|')" />
+  </ItemGroup>
+
+  <Target Name="ValidateTwinRuntime" BeforeTargets="PrepareForBuild">
+    <Error Condition="!$([System.IO.Path]::IsPathFullyQualified('$(NodeRuntime)')) or !Exists('$(NodeRuntime)')"
+           Text="Set NodeRuntime to the absolute path of an existing node.exe." />
+  </Target>
+</Project>

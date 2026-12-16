@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sentionce MCP · Control Center</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/console.js" defer></script>
+</head>
+<body>
+<svg class="defs" aria-hidden="true">
+  <defs>
+    <symbol id="home" viewBox="0 0 24 24"><path d="m1 11 11-9 11 9M4 9v12h6v-7h4v7h6V9"/></symbol>
+    <symbol id="case" viewBox="0 0 24 24"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M8 7V5q0-2 2-2h4q2 0 2 2v2M2 12h20M7 11v3m10-3v3"/></symbol>
+    <symbol id="pulse" viewBox="0 0 24 24"><path d="M1 12h5l3-10 6 20 3-10h5"/></symbol>
+    <symbol id="chip" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="1"/><path d="M8 1v3m4-3v3m4-3v3M8 20v3m4-3v3m4-3v3M1 8h3m-3 4h3m-3 4h3M20 8h3m-3 4h3m-3 4h3"/></symbol>
+    <symbol id="cloud" viewBox="0 0 24 24"><path d="M6 19a4.5 4.5 0 0 1-.5-9 6.6 6.6 0 0 1 13 .5A4.3 4.3 0 1 1 19 19Z"/></symbol>
+    <symbol id="link" viewBox="0 0 24 24"><path d="M10 7l3-3a5 5 0 0 1 7 7l-3 3a5 5 0 0 1-7 0M14 17l-3 3a5 5 0 0 1-7-7l3-3a5 5 0 0 1 7 0"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><path d="m3 5 7 7-7 7m10 0h8"/></symbol>
+    <symbol id="tower" viewBox="0 0 128 144">
+      <ellipse cx="66" cy="133" rx="58" ry="6" fill="#01020a" opacity=".85"/>
+      <path d="M14 117v10l9 3v-9m49 8v10l12 2v-10m23-6v9l8-2v-11" fill="#03040a" stroke="#212130"/>
+      <path d="M9 26 76 3l44 14v111l-44 9-67-15Z" fill="url(#rim)" stroke="#9496af"/>
+      <path d="M9 26 76 3l43 14-41 9Z" fill="#29283a"/>
+      <path d="M10 26 76 4l42 13" fill="none" stroke="#d4d9e7"/>
+      <path d="M12 30 74 10v122l-62-13Z" fill="#050512" stroke="#060810" stroke-width="3"/>
+      <path d="M15 32 71 15v113l-56-11Z" fill="currentColor" mask="url(#pane)" stroke="currentColor" stroke-width=".6"/>
+      <path d="M18 36 66 21v79l-48-6Z" fill="#060716" opacity=".55"/>
+      <g stroke="currentColor" fill="#0c0b18">
+        <ellipse cx="24" cy="54" rx="7" ry="15" stroke-width="1.6"/>
+        <ellipse cx="24" cy="54" rx="4" ry="10" stroke-width="2"/>
+        <path d="M34 43v26h14V40Z M51 36v34m4-35v33m4-34v34M21 75h45v8H21Z"/>
+        <path d="M42 54Q67 55 61 26M42 55Q74 63 65 25" fill="none" stroke-width="2"/>
+        <ellipse cx="41" cy="54" rx="6" ry="9"/>
+        <path d="m21 102 40 5v15l-40-7ZM30 84v9m10-9v9m6-9v9m5-9v9" stroke-opacity=".55"/>
+      </g>
+      <path d="M16 32 70 16 16 76Zm0 58 54-58v6L16 94Z" fill="#d6dfff" opacity=".11"/>
+      <path d="m16 37 54-16m-54 94 54 11M21 79h44" stroke="currentColor" stroke-width="2" opacity=".9"/>
+      <path d="M79 8 117 19v106l-38 8Z" fill="#060610" stroke="#454858"/>
+      <path d="M83 15 114 23v99l-31 6Z" fill="currentColor" mask="url(#pane)"/>
+      <g transform="translate(99 40) skewY(9) scale(.78 1)"><use href="#fan"/></g>
+      <g transform="translate(99 72) scale(.78 1)"><use href="#fan"/></g>
+      <g transform="translate(99 104) skewY(-7) scale(.78 1)"><use href="#fan"/></g>
+      <path d="M84 15v113m29-104v98" stroke="#04040a" stroke-width="3"/>
+      <path d="M80 12v119m37-111v104M12 30v88" stroke="#dfe5fb" opacity=".45"/>
+      <path d="m82 129 32-6" stroke="currentColor" opacity=".85"/>
+    </symbol>
+    <linearGradient id="rim"><stop stop-color="#181728"/><stop offset=".55" stop-color="#0b0c1e"/><stop offset=".6" stop-color="#646578"/><stop offset=".7" stop-color="#080919"/><stop offset="1" stop-color="#252736"/></linearGradient>
+    <linearGradient id="glass" x2=".3" y2="1"><stop stop-color="#fff" stop-opacity=".1"/><stop offset=".46" stop-color="#fff" stop-opacity=".65"/><stop offset=".8" stop-color="#fff" stop-opacity=".07"/><stop offset="1" stop-color="#fff" stop-opacity=".45"/></linearGradient>
+    <mask id="pane" maskUnits="userSpaceOnUse" x="0" y="0" width="128" height="144"><rect width="128" height="144" fill="url(#glass)"/></mask>
+    <radialGradient id="rgb"><stop stop-color="#0a0615"/><stop offset=".31" stop-color="#0c0914"/><stop offset=".38" stop-color="#fff"/><stop offset=".6" stop-color="#fff" stop-opacity=".24"/><stop offset=".88" stop-color="#080818" stop-opacity=".5"/><stop offset="1" stop-color="#fff"/></radialGradient>
+    <g id="fan">
+      <circle r="16" fill="currentColor"/>
+      <circle r="16" fill="url(#rgb)" stroke="currentColor"/>
+      <path d="M3-5Q9-14 14-5L6 1M-3 5Q-9 14-14 5L-6-1M5 3Q14 9 5 14L-1 6M-5-3Q-14-9-5-14L1-6" fill="#fff" opacity=".27"/>
+      <circle r="2" fill="currentColor"/>
+    </g>
+    <linearGradient id="paint" x2=".05" y2="1"><stop stop-color="#ffbc5f"/><stop offset=".23" stop-color="#fc6903"/><stop offset=".4" stop-color="#922e00"/><stop offset=".52" stop-color="#ff7603"/><stop offset="1" stop-color="#b53700"/></linearGradient>
+    <linearGradient id="metal"><stop stop-color="#17151b"/><stop offset=".27" stop-color="#f3eee7"/><stop offset=".55" stop-color="#4a4441"/><stop offset=".84" stop-color="#b1aaa3"/><stop offset="1" stop-color="#17131a"/></linearGradient>
+    <symbol id="kit" viewBox="0 0 100 64">
+      <path d="m7 22 68-8 17 5 3 30-66 11L7 54Z" fill="#451800" stroke="#03040d" stroke-width="3"/>
+      <path d="m6 20 17 4 3 35L6 53Z" fill="#a83e00"/>
+      <path d="m6 20 72-7 15 4-70 9Z" fill="#ffb154"/>
+      <path d="m23 25 70-8 2 30-69 12Z" fill="url(#paint)"/>
+      <path d="m6 30 18 5 70-9M8 51l18 6 68-12" stroke="#321b13" stroke-width="3" fill="none"/>
+      <path d="m28 50 62-10m-64 6 63-10M28 28l60-7" stroke="#ffba58" fill="none" opacity=".65"/>
+      <path d="M38 18v-6q0-4 4-4l19-2q4 0 4 4v6" fill="none" stroke="#05050c" stroke-width="7"/>
+      <path d="M38 18v-6q0-4 4-4l19-2q4 0 4 4v6" fill="none" stroke="url(#metal)" stroke-width="4"/>
+      <path d="m42 9 18-2" stroke="#191210" stroke-width="6"/>
+      <path d="m8 21 5 1 1 14-6-1Zm10 3 7 1 1 14-7-1ZM88 18l5-1 1 14-5 1Z" fill="url(#metal)"/>
+      <g fill="url(#metal)" stroke="#110b0b"><path d="M33 29l9-1 1 15-9 1ZM75 24l9-1 1 14-9 1Z"/></g>
+      <path d="M36 39l5-1m37-5 5-1" stroke="#160f0c" stroke-width="4"/>
+    </symbol>
+  </defs>
+</svg>
+<header>
+  <svg viewBox="0 0 40 28" aria-hidden="true" fill="none" stroke-width="3.5">
+    <path d="M17 3H9a6 6 0 0 0 0 12h13" stroke="#4dffc0"/>
+    <path d="M37 8q-1-5-6-5h-8l-6 9h13a6.5 6.5 0 0 1 0 13h-7M3 20q1 5 6 5h8l6-9" stroke="#bf72ff"/>
+  </svg>
+  Sentionce MCP <b>//</b><i></i>
+</header>
+<aside>
+  <button id="menu" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="navigation"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></svg></button>
+  <nav id="navigation" aria-label="Control Center">
+    <button id="homeNav" aria-current="page" aria-label="Overview" title="Overview"><svg><use href="#home"/></svg><span>Overview</span></button>
+    <button id="toolsNav" aria-label="Toolbox" title="Toolbox"><svg><use href="#case"/></svg><span>Toolbox</span></button>
+    <button id="activityNav" aria-label="Activity" title="Activity"><svg><use href="#pulse"/></svg><span>Activity</span></button>
+  </nav>
+  <small>Revision 6 preview</small>
+</aside>
+<main>
+  <div class="bar">
+    <h1 id="title">Overview</h1>
+    <select id="density" aria-label="Display density"><option value="standard">Standard view</option><option value="compact">Compact view</option></select>
+    <button id="refresh" aria-label="Refresh status" title="Refresh status"><svg viewBox="0 0 24 24"><path d="M22 3v6h-6M2 21v-6h6M3 10a9 9 0 0 1 16-4l3 3M2 15l3 3a9 9 0 0 0 16-4"/></svg></button>
+  </div>
+  <p id="notice" role="status">Reading local status…</p>
+  <div id="content" hidden>
+    <section id="incident" hidden aria-labelledby="warning">
+      <svg viewBox="0 0 24 24"><path d="M10 4Q12 1 14 4l9 15q1 2-2 2H3q-3 0-2-2Z M12 9v5m0 3v.2"/></svg>
+      <div><h2 id="warning"></h2><span id="summary"></span></div>
+      <button id="expand" aria-expanded="false" aria-controls="details">View incident</button>
+      <button id="hold"></button>
+      <div id="details" hidden><p id="evidence"></p><button id="help">Request assistance</button></div>
+    </section>
+    <section id="overview">
+      <div class="twins">
+        <div class="pc game">
+          <svg class="tower" aria-hidden="true"><use href="#tower"/></svg>
+          <div><h2>GamePC</h2><span id="gameStatus"></span><small id="gameAge"></small></div>
+        </div>
+        <div class="cable">
+          <div><svg><use href="#link"/></svg><span id="linkStatus"></span></div>
+          <div id="line" aria-hidden="true"><i></i><i></i><i></i></div>
+          <button id="openTools"><svg aria-hidden="true"><use href="#kit"/></svg><strong id="toolCount"></strong></button>
+        </div>
+        <div class="pc stream">
+          <svg class="tower" aria-hidden="true"><use href="#tower"/></svg>
+          <div><h2>StreamingPC</h2><span id="streamStatus"></span><small id="streamAge"></small></div>
+        </div>
+      </div>
+      <table>
+        <thead><tr><th>Service health</th><th class="game">GamePC</th><th class="stream">StreamingPC</th></tr></thead>
+        <tbody id="health"></tbody>
+      </table>
+      <small id="observed"></small>
+    </section>
+    <section id="tools" hidden>
+      <div class="bar"><h2 id="toolsTitle"></h2><input id="search" type="search" placeholder="Search tools" aria-label="Search tools"></div>
+      <div id="catalog"></div>
+    </section>
+    <section id="events">
+      <div class="bar">
+        <h2 id="eventsTitle">Recent activity</h2>
+        <button id="filter" aria-controls="query" aria-expanded="false"><svg viewBox="0 0 24 24"><path d="M2 4h20l-8 9v7l-4 2v-9Z"/></svg>Filter</button>
+        <input type="search" id="query" placeholder="Filter activity" aria-label="Filter activity" hidden>
+        <button id="viewAll">View all</button>
+      </div>
+      <div id="log"></div>
+    </section>
+  </div>
+</main>
+</body>
+</html>
