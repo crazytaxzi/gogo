@@ -1,0 +1,83 @@
+#!/usr/bin/env node
+import { spawn } from 'node:child_process'
+import { isAbsolute } from 'node:path'
+import { createInterface } from 'node:readline'
+import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+
+function options() {
+  const {values:{machine,state},tokens} = parseArgs({tokens:true,options:{
+    machine:{type:'string'},state:{type:'string'}
+  }})
+  if (tokens.length!==2 || !['GamePC','StreamingPC'].includes(machine) ||
+      !state || !isAbsolute(state)) throw new Error('INVALID_CONFIG')
+  return {machine,state}
+}
+
+async function probe({machine,state}) {
+  const main = fileURLToPath(new URL('./main.mjs',import.meta.url))
+  const child = spawn(process.execPath,[main,'--machine',machine,'--state',state],{windowsHide:true})
+  const closed = new Promise(resolve=>child.once('close',resolve))
+  const lines = createInterface({input:child.stdout,crlfDelay:Infinity})
+  const responses = lines[Symbol.asyncIterator]()
+  const timer = setTimeout(()=>child.kill('SIGKILL'),10000)
+  let stderr = '', stage = 'INITIALIZE_FAILED'
+  child.stderr.on('data',data=>{stderr=(stderr+data).slice(-1024)})
+  function abort() { lines.close(); child.kill('SIGKILL') }
+  for (const stream of [child,child.stdin,child.stdout,child.stderr,lines]) stream.on('error',abort)
+  function send(method,params,id) {
+    child.stdin.write(JSON.stringify({jsonrpc:'2.0',id,method,params})+'\n')
+  }
+  async function request(id,method,params) {
+    send(method,params,id)
+    const response = JSON.parse((await responses.next()).value)
+    if (response.jsonrpc!=='2.0' || response.id!==id || response.error ||
+        !response.result || response.result.isError) throw new Error(stage)
+    return response.result
+  }
+  async function read(id,ref) {
+    const result = await request(id,'tools/call',
+      {name:'capabilities.read',arguments:{ref}})
+    if (result.structuredContent?.machine!==machine) throw new Error(stage)
+    return result.structuredContent
+  }
+  try {
+    const protocolVersion = '2025-11-25'
+    const hello = await request(1,'initialize',{protocolVersion,capabilities:{},
+      clientInfo:{name:'Twin check',version:'1'}})
+    if (hello.protocolVersion!==protocolVersion || hello.serverInfo.name!=='Twin '+machine)
+      throw new Error(stage)
+    send('notifications/initialized')
+    stage = 'LIST_FAILED'
+    const {tools} = await request(2,'tools/list',{})
+    const names = new Set(tools.map(tool=>tool.name))
+    if (tools.length!==4 || !['search','describe','read','run'].every(name=>names.has('capabilities.'+name)))
+      throw new Error(stage)
+    stage = 'SYSTEM_INFO_FAILED'
+    const {platform,arch} = await read(3,'host.system.info')
+    if (platform!==process.platform || arch!==process.arch) throw new Error(stage)
+    stage = 'HEART_FAILED'
+    const heart = await read(4,'host.mcp.heart')
+    if (typeof heart.state!=='string' || !/^[A-Z_]{1,64}$/.test(heart.state)) throw new Error(stage)
+    stage = 'SHUTDOWN_FAILED'
+    child.stdin.end()
+    if (!(await responses.next()).done || await closed!==0) throw new Error(stage)
+    // A new child cannot attest to the supervisor's service, Internet or peer observations.
+    return {ok:true,machine,platform,incidentState:heart.state}
+  } catch {
+    abort()
+    await closed
+    return {ok:false,machine,error:stderr.trim().endsWith('MACHINE_MISMATCH')?'MACHINE_MISMATCH':stage}
+  } finally {
+    clearTimeout(timer)
+    lines.close()
+  }
+}
+
+let result
+try {
+  const config = options()
+  result = await probe(config).catch(()=>({ok:false,error:'PROBE_FAILED'}))
+} catch { result = {ok:false,error:'INVALID_CONFIG'} }
+console.log(JSON.stringify({...result,scope:'transient-stdio',checkedAt:new Date().toISOString()}))
+if (!result.ok) process.exitCode = 1
