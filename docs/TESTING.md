@@ -1,6 +1,6 @@
 # Build and verification guide
 
-[Overview](../README.md) · [MCP examples](INTERFACES.md) · [Open gates](ROADMAP.md)
+[Overview](../README.md) · [MCP examples](INTERFACES.md) · [Open gates](ROADMAP.md) · [Configuration and recovery](Configuration.md)
 
 Run commands from the repository root. Use a disposable working environment and an ordinary account. These checks build local engineering artifacts under `refuse/`. They do not install a service or enroll a machine.
 
@@ -10,15 +10,21 @@ The Windows baseline used Node.js 26.13.0 with `node:sqlite` and SQLite FTS5. No
 
 ```powershell
 node --version
+$run = Join-Path (Get-Location) "refuse/core-$([guid]::NewGuid().ToString('N'))"
+New-Item -ItemType Directory -Path $run | Out-Null
+$env:TEMP = $run
+$env:TMP = $run
 $tests = @(
-    'app', 'catalog', 'check', 'console', 'desktop-status', 'enrollment', 'incidents',
-    'link', 'operations', 'peer', 'protocol', 'tools', 'ui'
+    'app', 'catalog', 'check', 'config-web', 'console', 'desktop-status', 'enrollment', 'incidents',
+    'link', 'operations', 'peer', 'protocol', 'reconcile', 'settings', 'tools', 'ui'
 ) | ForEach-Object { "test/$_.test.mjs" }
 node --test $tests
 node --test test/operations.test.mjs test/catalog.test.mjs
 ```
 
 The tests use local child processes, temporary state, fault injection and loopback listeners. The Windows enrollment tests use Windows PowerShell and CNG to create disposable credentials. On Windows one POSIX permission test is expected to skip. Inspect any other skip, failure or cancellation. A zero exit status on the local suite says nothing about external accounts or real network failover.
+
+[Configuration and recovery](Configuration.md) covers the setup document review, explicit witness binding, and recovery boundaries. For a setup or replay fixture, use a writable local Windows directory with absolute paths. Keep the manually bound witness outside the fixture state directory and retain its latest valid history when restoring fault-injection snapshots. These checks cover ordinary local Windows paths, including spaces. UNC shares, extended-length path forms and deep Windows paths remain outside the recorded qualification.
 
 ## Windows desktop
 
@@ -91,4 +97,6 @@ The Session 0 monitor, packaged stdio worker and foreground broker are exercised
 
 ## Evidence for this checkpoint
 
-Windows engineering checks recorded a 22-file ordinary desktop output, six offscreen renders, shutdown callback results for normal stop, fault and timeout, rejection of missing payloads and elevated execution, and packaged stdio replay in both profiles. These are individual component checks. The foreground broker and replay also passed under an interactive standard user. Windows Service Control Manager, full session restoration, provider, two-host and installation qualification remain open.
+The source suite passed 133 tests with one expected POSIX-only skip on Windows. The packaged foreground broker and direct stdio replay passed in both MCP profiles. Isolated restore tests exercised two cases. A separately retained witness detected an older state tree, and an unavailable enrolled witness blocked effect writes. A coordinated rewind of state and witness remains unsafe without independently retained history. See [write safety](WriteSafety.md).
+
+Windows engineering checks also covered the ordinary desktop output inventory, six offscreen renders, shutdown callbacks, missing payloads and elevation refusal. Windows Service Control Manager, full session restoration, provider, two-host and installed lifecycle qualification remain open.

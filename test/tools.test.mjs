@@ -238,9 +238,12 @@ test('explicit recovery through dispatch restores missing target and keeps inter
   await assert.rejects(call('file.recover',{...args,path:path+'other'}),{code:'HASH_MISMATCH'})
   await assert.rejects(call('file.recover',{...args,stageId:stageId.slice(0,96)+'0'.repeat(64)}),{code:'HASH_MISMATCH'})
   const {createApp}=await import('../src/app.mjs')
-  const stateDir=await mkdtemp(join(tmpdir(),'twin-io-app-'))
-  const app=createApp({machine:'Atlas-7',stateDir})
-  t.after(async ()=>{ app.close(); await rm(stateDir,{recursive:true,force:true}) })
+  const root=await mkdtemp(join(tmpdir(),'twin-io-app-'))
+  let app
+  t.after(async ()=>{
+    try { app?.close() } finally { await rm(root,{recursive:true,force:true}) }
+  })
+  app=createApp({machine:'Atlas-7',stateDir:join(root,'state')})
   const result=await app.dispatch('capabilities.run',{target:'Atlas-7',operationId:'recover-1',ref:'host.file.recover',args})
   assert.equal(result.sha256,expectedSha256)
   assert.equal(await readFile(path,'utf8'),before)

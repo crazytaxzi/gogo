@@ -23,6 +23,7 @@ internal sealed partial class Center : Window
     readonly Dictionary<string,Button> switches = new();
     readonly ConsoleSession session;
     readonly string machine;
+    readonly bool setup;
     readonly TextBlock hostLabel=Label("",17,White,true);
     Profile ProfileNow => current.Settings.Values;
     string LocalName => ProfileNow.LocalName;
@@ -37,6 +38,14 @@ internal sealed partial class Center : Window
     static TextBlock Label(string value, double size=16, string color=White, bool bold=false) =>
         new() { Text=value, FontSize=size, Foreground=Ink(color), FontWeight=bold ? FontWeights.SemiBold : FontWeights.Normal,
             TextWrapping=TextWrapping.Wrap, VerticalAlignment=VerticalAlignment.Center };
+    static TextBox ReadOnlyDocument(TextBlock label,string text)
+    {
+        var document=new TextBox { Text=text, IsReadOnly=true, TextWrapping=TextWrapping.Wrap,
+            MaxHeight=180, VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            Foreground=Ink(White), Background=Ink("#0A1422"), BorderBrush=Ink("#7189A8"), Padding=new Thickness(6) };
+        AutomationProperties.SetLabeledBy(document,label);
+        return document;
+    }
     static Button ActionButton(string text, Action callback)
     {
         var b=new Button { Content=text, VerticalAlignment=VerticalAlignment.Center };
@@ -105,9 +114,11 @@ internal sealed partial class Center : Window
         "SUSPECT"=>"Checking health",
         _=>code
     };
-    public Center(ConsoleSession session,string machine)
+    public Center(ConsoleSession session,string machine,bool setup=false)
     {
         this.session=session;
+        this.setup=setup;
+        if(setup) page=4;
         clock.Tick+=(_,_)=>Tick();
         Loaded+=(_,_)=>clock.Start();
         Closed+=(_,_)=>clock.Stop();
@@ -183,8 +194,27 @@ internal sealed partial class Center : Window
         notice.Text=command==null ? "Reading local status..." : "Recording change...";
         try
         {
-            string? error=command is SaveProfile edit ? await session.Save(edit) : null;
-            bool accepted=command is null or SaveProfile || await session.Apply(command);
+            bool configChanged=command is SaveProfile or ImportProfile;
+            bool accepted=true;
+            string? error=null;
+            switch(command)
+            {
+                case SaveProfile edit:
+                    error=await session.Configure("api/config",edit);
+                    break;
+                case ImportProfile import:
+                    error=await session.Configure("api/config/import",import);
+                    break;
+                case PreviewProfile preview:
+                    error=await session.Configure("api/config/preview",preview.Payload,preview.Display);
+                    break;
+                case ExportProfile export:
+                    export.Write(await session.Export());
+                    break;
+                case not null:
+                    accepted=await session.Apply(command);
+                    break;
+            }
             current=await session.Read();
             valid=true;
             hostLabel.Text=LocalName;
@@ -192,10 +222,10 @@ internal sealed partial class Center : Window
             hostLabel.Foreground=Ink(LocalLeft?Purple:Mint);
             Title=ProfileNow.ServerTitle+"  /  Control Center  /  "+LocalName;
             Tick();
-            notice.Text=error ?? (command is SaveProfile
+            notice.Text=error ?? (configChanged
                 ? "Settings saved. Names and layout updated. Restart the MCP connection to use the new defaults."
                 : accepted ? "" : "Change declined. Review the refreshed status before trying again.");
-            if(retainDraft && (command==null || error!=null)) checkProfileRevision?.Invoke();
+            if(retainDraft && (command is null or PreviewProfile or ExportProfile || error!=null)) checkProfileRevision?.Invoke();
             else Draw();
         }
         catch(Exception)
@@ -222,7 +252,7 @@ internal sealed partial class Center : Window
             nav[i].Background=i==page ? Fade("#15435D","#332D62") : Brushes.Transparent;
             nav[i].BorderBrush=i==page ? Ink("#748CE2") : Brushes.Transparent;
         }
-        title.Text=sections[page];
+        title.Text=setup && page==4 ? "Setup" : sections[page];
         content.Children.Clear();
         switches.Clear();
         checkProfileRevision=null;
@@ -399,5 +429,14 @@ internal sealed partial class Center : Window
             if(!h.Requested) Decision("Request assistance","help");
         }
         Add(actions);
+        Heading("Pinned recovery procedure");
+        if(h.RecoveryProcedure is PinnedRecovery procedure)
+        {
+            Add(Label("Procedure digest   "+procedure.Digest,14,Muted));
+            var label=Label("Reviewed recovery instructions",15,Mint,true);
+            Add(label);
+            Add(Line(ReadOnlyDocument(label,procedure.Markdown)));
+        }
+        else Add(Label("No reviewed procedure is recorded for this incident.",15,Muted));
     }
 }

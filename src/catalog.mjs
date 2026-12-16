@@ -96,6 +96,7 @@ import { validId } from './settings.mjs'
 
 export class Catalog {
   #db
+  #claim
   #handlers
 
   constructor(file, machine, handlers) {
@@ -108,6 +109,7 @@ export class Catalog {
       this.#db.exec(`
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS write_receipts(digest TEXT PRIMARY KEY, result TEXT NOT NULL, mac TEXT NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS changes(
           revision TEXT PRIMARY KEY, tool TEXT NOT NULL, depth INTEGER NOT NULL, body TEXT NOT NULL
         ) STRICT;
@@ -128,10 +130,28 @@ export class Catalog {
     if (this.#db.isOpen) this.#db.close()
   }
 
+  // Management writes are synchronous. Include the provider acknowledgement
+  // in the same transaction as the catalog event, including no-op toggles.
+  withClaim(digest, sign, apply) {
+    check(!this.#claim,'WRITE_IN_PROGRESS')
+    this.#claim={digest,sign}
+    try { return apply() } finally { this.#claim=undefined }
+  }
+
+  receipt(digest, verify) {
+    const row=this.#db.prepare('SELECT result,mac FROM write_receipts WHERE digest=?').get(digest)
+    if (!row) return
+    const result=JSON.parse(row.result)
+    check(verify(result,row.mac),'OPERATION_UNKNOWN')
+    return result
+  }
+
   #transaction(fn) {
     this.#db.exec('BEGIN IMMEDIATE')
     try {
       const value = fn()
+      if (this.#claim) this.#db.prepare('INSERT INTO write_receipts VALUES(?,?,?)')
+        .run(this.#claim.digest,JSON.stringify(value),this.#claim.sign(value))
       this.#db.exec('COMMIT')
       return value
     } catch (e) {

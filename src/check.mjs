@@ -8,17 +8,21 @@ import { parseArgs } from 'node:util'
 import { validId } from './settings.mjs'
 
 function options() {
-  const {values:{machine,state},tokens} = parseArgs({tokens:true,options:{
-    machine:{type:'string'},state:{type:'string'}
+  const {values,tokens} = parseArgs({tokens:true,options:{
+    machine:{type:'string'},state:{type:'string'},'write-witness':{type:'string'}
   }})
-  if (tokens.length!==2 || !validId(machine) ||
+  const {machine,state,'write-witness':writeWitnessPath}=values
+  if (tokens.length!==Object.keys(values).length || !validId(machine) ||
+      (writeWitnessPath!==undefined && !isAbsolute(writeWitnessPath)) ||
       !state || !isAbsolute(state)) throw new Error('INVALID_CONFIG')
-  return {machine,state}
+  return {machine,state,writeWitnessPath}
 }
 
-async function probe({machine,state}) {
+async function probe({machine,state,writeWitnessPath}) {
   const main = fileURLToPath(new URL('./main.mjs',import.meta.url))
-  const child = spawn(process.execPath,[main,'--machine',machine,'--state',state],{windowsHide:true})
+  const args = [main,'--machine',machine,'--state',state]
+  if (writeWitnessPath!==undefined) args.push('--write-witness',writeWitnessPath)
+  const child = spawn(process.execPath,args,{windowsHide:true})
   const closed = new Promise(resolve=>child.once('close',resolve))
   const lines = createInterface({input:child.stdout,crlfDelay:Infinity})
   const responses = lines[Symbol.asyncIterator]()
@@ -48,7 +52,7 @@ async function probe({machine,state}) {
     const protocolVersion = '2025-11-25'
     const hello = await request(1,'initialize',{protocolVersion,capabilities:{},
       clientInfo:{name:'Twin check',version:'1'}})
-    if (hello.protocolVersion!==protocolVersion || hello.serverInfo.name!=='Twin '+machine)
+    if (hello.protocolVersion!==protocolVersion || typeof hello.serverInfo?.name!=='string' || !hello.serverInfo.name)
       throw new Error(stage)
     send('notifications/initialized')
     stage = 'LIST_FAILED'

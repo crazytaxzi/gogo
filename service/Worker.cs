@@ -23,6 +23,11 @@ static class Worker
                 "--machine", settings.Machine, "--state", settings.State
             }
         };
+        if (settings.WriteWitness is string witness)
+        {
+            start.ArgumentList.Add("--write-witness");
+            start.ArgumentList.Add(witness);
+        }
         if (settings.Compact && !probe) start.ArgumentList.Add("--compact");
         start.Environment.Remove("NODE_OPTIONS");
         start.Environment.Remove("NODE_PATH");

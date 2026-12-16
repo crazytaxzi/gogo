@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -24,12 +25,24 @@ internal sealed partial class Center
         {
             try
             {
-                var window = new Center(session, "Atlas-7");
                 await session.Connect();
+                var witness=Path.Combine(scratch,"setup-witness.sqlite");
+                using (var setupSession=new ConsoleSession("Atlas-7",Path.Combine(scratch,"setup"),witness))
+                {
+                    await setupSession.Connect();
+                    var setupWindow=new Center(setupSession,"Atlas-7",setup:true);
+                    setupWindow.RefreshStatus();
+                    await setupWindow.pending;
+                    if (!File.Exists(witness) || !setupWindow.valid || setupWindow.page!=4 ||
+                        setupWindow.title.Text!="Setup" || !setupWindow.switches.ContainsKey("saveSettings"))
+                        throw new InvalidOperationException("Setup editor");
+                    setupWindow.Close();
+                }
+                var window = new Center(session, "Atlas-7");
                 window.RefreshStatus();
                 await window.Smoke(scratch);
                 File.WriteAllText(Path.Combine(scratch, "PASS.txt"),
-                    "Status, unknown evidence, navigation, disable, enable, filtered activity, overview takeover, settings preview, cancel, conflict, Unicode rename and restore, incident controls, offscreen renders.");
+                    "Status, unknown evidence, navigation, disable, enable, filtered activity, overview takeover, setup, generated settings preview, cancel, conflict, Unicode rename and restore, recovery review, portable import/export, incident controls, offscreen renders.");
                 app.Shutdown(0);
             }
             catch (Exception error)
@@ -115,12 +128,19 @@ internal sealed partial class Center
         Require(fixture.ExitCode==0,"Fixture");
         await Press(refresh);
         Require(current.Heart.State=="AWAITING_OPERATOR", "Incident");
+        var pinned=current.Heart.RecoveryProcedure ?? throw new InvalidOperationException("Missing procedure pin");
+        Require(pinned.Markdown.Length>0 && pinned.Digest.Length>0,"Pinned procedure evidence");
         await Press(nav[0]);
         Capture("Alert");
         await Press(switches["takeOver"]);
         Require(current.Heart.Held && !switches.ContainsKey("takeOver"),"Overview takeover");
         await Press(switches["viewIncident"]);
         Require(page==3,"View incident");
+        Require(Field("Reviewed recovery instructions").IsReadOnly &&
+            Field("Reviewed recovery instructions").Text==pinned.Markdown,
+            "Reviewed instructions displayed from the incident pin");
+        Require(Descendants(content).OfType<TextBlock>().Any(text=>text.Text.EndsWith(pinned.Digest,StringComparison.Ordinal)),
+            "Pinned procedure digest displayed");
         await Press(switches["release"]);
         Capture("Incident");
         await Press(switches["hold"]);
@@ -135,7 +155,7 @@ internal sealed partial class Center
         Require(localField!.Text=="Atlas-7" && rightField!.IsChecked==false,"Cancel draft");
         localField.Text="Draft";
         var saved=current.Settings;
-        Require(await session.Save(new SaveProfile(saved.Revision,saved.Values with {ServerTitle="連携 MCP"}))==null,
+        Require(await session.Configure("api/config",new SaveProfile(saved.Revision,saved.Values with {ServerTitle="連携 MCP"}))==null,
             "Concurrent profile writer");
         await Press(refresh);
         Require(localField.Text=="Draft" && !switches["saveSettings"].IsEnabled,"Stale draft preserved");
@@ -164,8 +184,60 @@ internal sealed partial class Center
             "Unchecked state clear");
         await Press(switches["restoreSettings"]);
         await Press(switches["saveSettings"]);
-        Require(LocalLeft && LocalName=="Atlas-7" && current.Heart.Held && ProfileNow==(saved.Values with {ServerTitle="連携 MCP"}),"Restore profile");
+        Require(LocalLeft && LocalName=="Atlas-7" && current.Heart.Held && ProfileNow.ServerTitle=="連携 MCP","Restore profile");
+        var active=ProfileNow;
+        var stepField=Field("Recovery step IDs");
+        string reversed=string.Join(Environment.NewLine,active.Recovery.Steps.Reverse());
+        stepField.Text=reversed;
+        var review=Choice("I reviewed the proposed recovery procedure");
+        Require(!review.IsEnabled,"Recovery review disabled without preview");
+        await Press(switches["saveSettings"]);
+        Require(notice.Text.Contains("confirm your review",StringComparison.Ordinal) &&
+            ProfileNow.Recovery.Steps.SequenceEqual(active.Recovery.Steps),"Unreviewed recovery rejected");
+        Field("Tunnel reference (optional)").Text="local-tunnel";
+        Field("OAuth reference (optional)").Text="local-oauth";
+        Field("MCP endpoint (optional)").Text="http://fixture.invalid/mcp";
+        await Press(switches["previewSettings"]);
+        Require(notice.Text.Contains("Check names",StringComparison.Ordinal) && ProfileNow.Endpoint==active.Endpoint,
+            "Invalid endpoint preview rejected");
+        Field("MCP endpoint (optional)").Text="https://fixture.invalid/custom/route";
+        await Press(switches["previewSettings"]);
+        Require(review.IsEnabled && Descendants(content).OfType<TextBox>().Any(box=>box.IsReadOnly &&
+            box.Text.Contains(active.Recovery.Steps[0],StringComparison.Ordinal)),"Generated recovery preview");
+        Require(ProfileNow.Recovery.Steps.SequenceEqual(active.Recovery.Steps),"Preview leaves active procedure intact");
+        review.IsChecked=true;
+        stepField.Text+=" ";
+        Require(!review.IsEnabled && review.IsChecked==false,"Editing invalidates review");
+        await Press(switches["previewSettings"]);
+        review.IsChecked=true;
+        await Press(switches["saveSettings"]);
+        Require(ProfileNow.Recovery.Steps.SequenceEqual(active.Recovery.Steps.Reverse()),"Reviewed procedure saved");
+        Require(ProfileNow.ProviderRefs==new ProviderReferences("local-tunnel","local-oauth") &&
+            ProfileNow.Endpoint=="https://fixture.invalid/custom/route","Local binding saved");
+        var portable=await session.Export();
+        var serialized=portable.GetRawText();
+        Require(!serialized.Contains("local-tunnel",StringComparison.Ordinal) &&
+            !serialized.Contains("local-oauth",StringComparison.Ordinal) &&
+            !serialized.Contains("fixture.invalid",StringComparison.OrdinalIgnoreCase),"Local binding omitted from export");
+        var path=Path.Combine(scratch,"MCP-Settings.json");
+        File.WriteAllText(path,serialized);
+        await Press(switches["restoreSettings"]);
+        await Press(switches["previewSettings"]);
+        Choice("I reviewed the proposed recovery procedure").IsChecked=true;
+        await Press(switches["saveSettings"]);
+        Require(ProfileNow.Recovery.Steps.SequenceEqual(active.Recovery.Steps),"Previous reviewed procedure restored");
+        importConfiguration!(ReadPortableFile(path));
+        await pending;
+        Require(ProfileNow.Recovery.Steps.SequenceEqual(active.Recovery.Steps),"Portable preview leaves active state intact");
+        Require(Field("Recovery step IDs").Text==reversed,"Portable preview loads staged procedure");
+        Choice("I reviewed the proposed recovery procedure").IsChecked=true;
+        await Press(switches["saveSettings"]);
+        Require(ProfileNow.Recovery.Steps.SequenceEqual(active.Recovery.Steps.Reverse()) &&
+            ProfileNow.ProviderRefs==active.ProviderRefs && ProfileNow.Endpoint==active.Endpoint,
+            "Portable import retains local binding");
         await Press(nav[3]);
+        Require(current.Heart.RecoveryProcedure==pinned && Field("Reviewed recovery instructions").Text==pinned.Markdown &&
+            current.Settings.Documents["MCP-Recovery.md"]!=pinned.Markdown,"Open incident keeps original reviewed procedure");
         await Press(switches["release"]);
         Require(!current.Heart.Held, "Release");
         await Press(switches["help"]);

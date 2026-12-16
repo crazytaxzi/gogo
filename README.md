@@ -32,9 +32,9 @@ Reuse the PowerShell `$state` above after the probe finishes.
 node src/console.mjs --machine Node-A --state "$state"
 ```
 
-Open the printed loopback URL privately. Its fragment contains a session secret. Inspect activity and catalog entries, then stop the process with Ctrl+C. Keep the state private and remove only your disposable directory after all processes using it exit.
+Open the printed loopback URL privately. Its fragment contains a session secret. Inspect activity and catalog entries, then stop the process with Ctrl+C. Keep the state and its write history private.
 
-Open **Settings** in either the native or browser Control Center. Edit the display names and placement for this installation, use **Preview** to check your draft, and select **Save settings** to apply it. **Cancel edits** reloads the latest saved values. **Load previous values** loads the last saved profile into the form for review. Select **Save settings** to restore it. If another console saves first, copy any edits you want to keep, cancel the stale draft, and apply your changes to the latest values.
+Open **Settings** to edit names, placement, connection defaults or recovery steps. In the browser, choose **Review edits** and then **Apply reviewed settings**. To undo a change, choose **Review last good settings** and check the previous profile before applying it. If another console saves first, copy the edits you want to keep, cancel the stale draft and reapply them to the current profile.
 
 Names and placement update after saving. Refresh another open console to see those changes. The names and position are local preferences. Routing IDs, incident holds, pending targets and receipts stay with the installation. The overview shows the age of the local snapshot and the most recent service observation.
 
@@ -47,6 +47,14 @@ node src/main.mjs --machine Node-A --state "$state"
 ```
 
 The worker waits for input. See the [message sequence and tool inventory](docs/INTERFACES.md) for a complete read-only example.
+
+## Configuration and recovery
+
+Setup and both consoles use the same versioned configuration. Recovery changes require explicit review. An open incident keeps its original procedure. [Configuration and recovery](docs/Configuration.md) explains setup, validation and portable import and export. Exports omit credentials, provider references and the endpoint.
+
+Each installation records writes in a separate SQLite file called a witness. **Keep the latest witness outside any backup you roll back.** Restoring the history alongside the data can allow a write to happen twice. See [Write safety](docs/WriteSafety.md) before restoring retained state.
+
+For disposable examples, stop all processes using the state directory. Remove only that test directory and its matching sibling file `<state-directory>.write-witness.sqlite`. Preserve the witness for every installation you intend to keep.
 
 ## What works here
 

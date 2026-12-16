@@ -103,7 +103,14 @@
       <div><h2 id="warning"></h2><span id="summary"></span></div>
       <button id="expand" aria-expanded="false" aria-controls="details">View incident</button>
       <button id="hold"></button>
-      <div id="details" hidden><p id="evidence"></p><button id="help">Request assistance</button></div>
+      <div id="details" hidden>
+        <p id="evidence"></p><button id="help">Request assistance</button>
+        <details id="incidentProcedure" hidden>
+          <summary>Pinned recovery procedure</summary>
+          <pre id="incidentProcedureText"></pre>
+          <p>Procedure digest <code id="incidentProcedureDigest"></code></p>
+        </details>
+      </div>
     </section>
     <section id="overview">
       <div class="twins">
@@ -132,9 +139,11 @@
       <div id="catalog"></div>
     </section>
     <section id="settings" hidden aria-labelledby="settingsHeading">
-      <h2 id="settingsHeading">Console preferences</h2>
+      <h2 id="settingsHeading">Configuration</h2>
       <p>Local routing ID <strong id="routingId"></strong>. Display names and placement leave existing work assigned to this installation.</p>
-      <form id="preferences" aria-describedby="activation">
+      <p id="configNotices" role="status"></p>
+      <p id="settingsMessage" role="status" tabindex="-1"></p>
+      <form id="preferences" aria-describedby="activation" hidden>
         <fieldset >
           <legend>Appearance</legend>
           <label for="localName">Local display name</label><input id="localName" required maxlength="64">
@@ -147,22 +156,63 @@
           <p id="activation">Names and layout update on save. Restart the MCP connection to use the new defaults. The expected peer ID checks identity on an authenticated connection. Pairing is separate.</p>
           <label for="serverTitle">MCP server title</label><input id="serverTitle" required maxlength="64">
           <label for="searchLimit">Default search results</label><input id="searchLimit" type="number" required min="1" max="50" step="1">
+          <label for="endpoint">Provider MCP endpoint (optional)</label><input id="endpoint" type="url" maxlength="512" autocomplete="off" spellcheck="false" aria-describedby="endpointHint">
+          <p id="endpointHint">Use an HTTPS URL with an approved provider hostname and path. Leave blank for local-only configuration.</p>
           <label for="peerId">Expected peer ID (optional)</label><input id="peerId" maxlength="64" spellcheck="false">
           <label for="compactMode">Use the compact MCP interface by default</label><input id="compactMode" type="checkbox">
+        </fieldset>
+        <fieldset id="providerInputs">
+          <legend>Provider references</legend>
+          <p id="referenceHint">Enter names from the local credential store. Start with a letter or number and use up to 80 letters, numbers, periods, underscores or hyphens. Credential references require a provider endpoint.</p>
+          <label for="tunnelReference">Tunnel credential reference (optional)</label><input id="tunnelReference" aria-describedby="referenceHint" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]{0,79}" maxlength="80" spellcheck="false" autocomplete="off">
+          <label for="oauthReference">OAuth credential reference (optional)</label><input id="oauthReference" aria-describedby="referenceHint" pattern="[a-zA-Z0-9][a-zA-Z0-9._\-]{0,79}" maxlength="80" spellcheck="false" autocomplete="off">
+        </fieldset>
+        <fieldset id="recoveryInputs">
+          <legend>Recovery procedure</legend>
+          <p id="recoveryHint">Enter one step per line in the desired order. Open incidents keep their reviewed procedure.</p>
+          <label for="recoverySteps">Recovery steps</label><textarea id="recoverySteps" rows="5" maxlength="200" required spellcheck="false" aria-describedby="recoveryHint"></textarea>
+          <p>Available steps: <code>inspect-status</code>, <code>verify-local-service</code>, <code>verify-provider-route</code>, <code>verify-peer</code>, <code>confirm-recovery</code>.</p>
         </fieldset>
         <div class="settings-actions">
           <button id="previewSettings" type="button" aria-expanded="false" aria-controls="settingsPreview">Preview</button>
           <button id="cancelSettings" type="button">Cancel edits</button>
-          <button id="restoreSettings" type="button" disabled>Load previous values</button>
-          <button id="saveSettings" type="submit">Save settings</button>
+          <button id="restoreSettings" type="button" disabled>Review last good settings</button>
+          <button id="saveSettings" type="submit">Review edits</button>
         </div>
-        <p id="settingsMessage" role="status" tabindex="-1"></p>
         <section id="settingsPreview" hidden aria-labelledby="previewTitle">
           <h3 id="previewTitle"></h3>
           <p><strong class="left" id="previewLeft"></strong> / <strong class="right" id="previewRight"></strong></p>
           <p id="previewConnection"></p>
         </section>
       </form>
+      <section id="configTransfer" aria-labelledby="transferHeading">
+        <h3 id="transferHeading">Portable settings</h3>
+        <p>Portable settings include the console layout, MCP defaults and recovery steps. Local identity and credential references stay on this installation.</p>
+        <label for="importConfig">Choose a portable JSON file for review</label>
+        <input id="importConfig" type="file" accept=".json,application/json" disabled>
+        <button id="exportConfig" type="button" disabled>Export portable settings</button>
+      </section>
+      <section id="configReview" hidden aria-labelledby="configReviewHeading">
+        <h3 id="configReviewHeading" tabindex="-1"></h3>
+        <p id="reviewSummary" role="status"></p>
+        <pre id="reviewChanges"></pre>
+        <div id="reviewProcedure" hidden>
+          <h4>Proposed MCP-Recovery.md</h4>
+          <pre id="reviewRecoveryDocument"></pre>
+        </div>
+        <p id="reviewRecoveryRow" hidden><input id="reviewRecovery" type="checkbox"> <label for="reviewRecovery">I reviewed the recovery procedure changes.</label></p>
+        <div class="settings-actions">
+          <button id="applyConfig" type="button">Apply reviewed settings</button>
+          <button id="cancelReview" type="button">Cancel review</button>
+        </div>
+      </section>
+      <details id="configDocuments" hidden>
+        <summary>View active configuration documents</summary>
+        <h3>MCP-Startup.json</h3>
+        <pre id="startupDocument"></pre>
+        <h3>MCP-Recovery.md</h3>
+        <pre id="recoveryDocument"></pre>
+      </details>
     </section>
     <section id="events">
       <div class="bar">

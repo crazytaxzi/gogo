@@ -6,11 +6,11 @@ namespace Sentionce.Service;
 sealed class HostFailure(string reason) : Exception(reason);
 
 sealed record Settings(string Machine, string State, string Pipe, bool Compact, bool Foreground,
-    System.Security.Principal.SecurityIdentifier? DesktopUser = null, string? StatusChannel = null, string ServiceId = "SentionceTwinR6")
+    System.Security.Principal.SecurityIdentifier? DesktopUser = null, string? StatusChannel = null, string ServiceId = "SentionceTwinR6", string? WriteWitness = null)
 {
     public static Settings Parse(string[] args)
     {
-        string? machine = null, state = null, pipe = null, serviceId = null;
+        string? machine = null, state = null, pipe = null, serviceId = null, writeWitness = null;
         bool compact = false, foreground = false;
         System.Security.Principal.SecurityIdentifier? desktop = null;
         for (int i = 0; i < args.Length; i++)
@@ -19,6 +19,7 @@ sealed record Settings(string Machine, string State, string Pipe, bool Compact, 
             {
                 case "--machine" when machine == null && i + 1 < args.Length: machine = args[++i]; break;
                 case "--state" when state == null && i + 1 < args.Length: state = args[++i]; break;
+                case "--write-witness" when writeWitness == null && i + 1 < args.Length: writeWitness = args[++i]; break;
                 case "--service-name" when serviceId == null && i + 1 < args.Length: serviceId = args[++i]; break;
                 case "--pipe" when pipe == null && i + 1 < args.Length: pipe = args[++i]; break;
                 case "--desktop-user" when desktop == null && i + 1 < args.Length:
@@ -38,7 +39,18 @@ sealed record Settings(string Machine, string State, string Pipe, bool Compact, 
             !Directory.Exists(state))
             throw new HostFailure("INVALID_CONFIG");
         if (desktop != null && pipe.Length > 92) throw new HostFailure("INVALID_CONFIG");
-        return new(machine, Path.GetFullPath(state), pipe, compact, foreground, desktop, ServiceId: serviceId ?? "SentionceTwinR6");
+        if (writeWitness != null)
+        {
+            if (!Regex.IsMatch(writeWitness, @"\A[A-Za-z]:[\\/]") || writeWitness[2..].Contains(':') ||
+                string.IsNullOrEmpty(Path.GetFileName(writeWitness)))
+                throw new HostFailure("INVALID_CONFIG");
+            try { writeWitness = Path.GetFullPath(writeWitness); }
+            catch (ArgumentException) { throw new HostFailure("INVALID_CONFIG"); }
+            if (!Directory.Exists(Path.GetDirectoryName(writeWitness)) || Directory.Exists(writeWitness))
+                throw new HostFailure("INVALID_CONFIG");
+        }
+        return new(machine, Path.GetFullPath(state), pipe, compact, foreground, desktop,
+                   ServiceId: serviceId ?? "SentionceTwinR6", WriteWitness: writeWitness);
     }
 }
 

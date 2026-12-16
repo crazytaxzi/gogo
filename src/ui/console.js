@@ -14,8 +14,8 @@ function connect() {
   return async (path, payload) => {
     if (!token) throw Error('Open the local Control Center link for this session.')
     const response = await fetch(path, {
-      method: 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token },
+      method: payload === undefined ? 'GET' : 'POST', redirect: 'error', cache: 'no-store', credentials: 'omit',
+      headers: { ...(payload === undefined ? {} : { 'Content-Type': 'application/json' }), Authorization: 'Bearer ' + token },
       body: JSON.stringify(payload)
     })
     const data = await response.json()
@@ -121,25 +121,50 @@ function renderOverview(status) {
   }
 }
 
+const recoveryIds = ['inspect-status', 'verify-local-service', 'verify-provider-route', 'verify-peer', 'confirm-recovery']
+
+function portableConfig(document) {
+  const hasKeys = (value, keys) => value && typeof value === 'object' &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key))
+  if (!hasKeys(document, ['profile', 'recovery', 'version']) || document.version !== 2 ||
+      !hasKeys(document.profile, ['localSide', 'compact', 'searchLimit']) ||
+      !hasKeys(document.recovery, ['steps'])) return false
+  const { localSide, compact, searchLimit } = document.profile
+  const { steps } = document.recovery
+  return ['left', 'right'].includes(localSide) && typeof compact === 'boolean' &&
+    Number.isInteger(searchLimit) && searchLimit >= 1 && searchLimit <= 50 &&
+    Array.isArray(steps) && steps.length > 0 && steps.every(step => recoveryIds.includes(step)) &&
+    new Set(steps).size === steps.length
+}
+
 function start() {
   const request = connect()
   let snapshot
   let busy = false
   let editingRevision
+  let configuration
+  let review
+  let reviewingFrom
   const form = $('preferences')
-  const fields = ['localName', 'peerName', 'peerId', 'serverTitle', 'localSide', 'searchLimit']
+  const fields = ['localName', 'peerName', 'peerId', 'serverTitle', 'localSide', 'searchLimit', 'endpoint']
+  const editorFields = [...fields, 'compactMode', 'tunnelReference', 'oauthReference', 'recoverySteps']
   const nav = { Overview: $('homeNav'), Toolbox: $('toolsNav'), Activity: $('activityNav'), Settings: $('settingsNav') }
 
   function writeDraft(profile) {
     for (const key of fields) $(key).value = profile[key]
     $('compactMode').checked = profile.compact
+    $('tunnelReference').value = profile.providerRefs.tunnel
+    $('oauthReference').value = profile.providerRefs.oauth
+    $('recoverySteps').value = profile.recovery.steps.join('\n')
     preview()
   }
 
   function draft() {
     const values = Object.fromEntries(fields.map(key => [key, $(key).value]))
-    return { ...values, version: 1, peerId: values.peerId.trim(),
-      searchLimit: $('searchLimit').valueAsNumber, compact: $('compactMode').checked }
+    return { ...values, version: 2, peerId: values.peerId.trim(),
+      searchLimit: $('searchLimit').valueAsNumber, compact: $('compactMode').checked,
+      providerRefs: { tunnel: $('tunnelReference').value, oauth: $('oauthReference').value },
+      recovery: { steps: $('recoverySteps').value.split('\n').map(step => step.trim()).filter(Boolean) } }
   }
 
   function settingsMessage(message, focus = false) {
@@ -148,17 +173,29 @@ function start() {
   }
 
   function loadSettings() {
-    editingRevision = snapshot.settings.revision
-    writeDraft(snapshot.settings.values)
+    editingRevision = configuration.revision
+    writeDraft(configuration.values)
+    closeReview()
     updateEditor()
   }
 
   function updateEditor() {
     $('routingId').textContent = snapshot.machine
-    const stale = editingRevision !== snapshot.settings.revision
-    $('saveSettings').disabled = busy || stale
-    $('restoreSettings').disabled = busy || stale || !snapshot.settings.previous
-    $('cancelSettings').disabled = busy
+    form.hidden = !configuration
+    $('configDocuments').hidden = !configuration
+    if (configuration) {
+      $('configNotices').textContent = configuration.notices.join(' ')
+      $('startupDocument').textContent = configuration.documents['MCP-Startup.json']
+      $('recoveryDocument').textContent = configuration.documents['MCP-Recovery.md']
+    }
+    const stale = configuration && editingRevision !== configuration.revision
+    const unavailable = busy || !configuration
+    for (const id of [...editorFields, 'cancelSettings', 'previewSettings', 'exportConfig']) $(id).disabled = unavailable
+    for (const id of ['saveSettings', 'importConfig']) $(id).disabled = unavailable || stale
+    $('restoreSettings').disabled = unavailable || stale || !configuration?.previous
+    $('applyConfig').disabled = unavailable || stale || !review || (review.recoveryChanged && !$('reviewRecovery').checked)
+    $('cancelReview').disabled = busy
+    $('reviewRecovery').disabled = busy
     if (stale) settingsMessage('Settings changed elsewhere. Cancel edits to load the latest saved values before saving again.')
   }
 
@@ -179,27 +216,114 @@ function start() {
     if (open) preview()
   }
 
-  async function saveSettings(event) {
-    event.preventDefault()
-    if (busy || !snapshot || editingRevision !== snapshot.settings.revision) return
+  function closeReview(restoreFocus = false) {
+    review = undefined
+    $('reviewRecovery').checked = false
+    $('configReview').hidden = true
+    $('reviewChanges').textContent = ''
+    $('reviewRecoveryDocument').textContent = ''
+    if (restoreFocus) reviewingFrom?.focus()
+  }
+
+  function stageReview(kind, candidate, payload, trigger) {
+    closeReview()
+    const { values, documents } = candidate
+    const recoveryChanged = JSON.stringify(values.recovery.steps) !== JSON.stringify(configuration.values.recovery.steps)
+    review = { kind, payload, recoveryChanged }
+    reviewingFrom = $(trigger)
+    const labels = {
+      localName: 'Local display name', peerName: 'Peer display name', localSide: 'Local position',
+      serverTitle: 'MCP server title', peerId: 'Expected peer ID', searchLimit: 'Default search results',
+      compact: 'Compact interface', endpoint: 'Provider MCP endpoint',
+      providerRefs: 'Provider references', recovery: 'Recovery steps'
+    }
+    const display = (key, value) => key === 'providerRefs' ?
+      'Tunnel: ' + (value.tunnel || 'unset') + '\nOAuth: ' + (value.oauth || 'unset') :
+      key === 'recovery' ? value.steps.map((step, index) => (index + 1) + '. ' + step).join('\n') :
+      typeof value === 'boolean' ? (value ? 'On' : 'Off') : value === '' ? 'Unset' : String(value)
+    const changes = Object.entries(labels).flatMap(([key, label]) => {
+      const before = display(key, configuration.values[key])
+      const after = display(key, values[key])
+      return before === after ? [] : [label + '\nCurrent\n' + before + '\nProposed\n' + after]
+    })
+    $('configReviewHeading').textContent = { edit: 'Review configuration edits', restore: 'Review last good settings',
+      import: 'Review portable settings import' }[kind]
+    $('reviewSummary').textContent = changes.length ? 'Confirm these changes to activate the reviewed configuration.' :
+      'The reviewed values match the active configuration.'
+    $('reviewChanges').textContent = changes.join('\n\n')
+    $('reviewRecoveryRow').hidden = !recoveryChanged
+    $('reviewProcedure').hidden = !recoveryChanged
+    $('reviewRecoveryDocument').textContent = recoveryChanged ? documents['MCP-Recovery.md'] : ''
+    $('configReview').hidden = false
+    $('configReviewHeading').focus()
+  }
+
+  function configError(error) {
+    return {
+      INVALID_INPUT: 'Configuration is invalid. Check the field requirements and use unique recovery step IDs.',
+      REVIEW_REQUIRED: 'Review and acknowledge the recovery procedure before applying the changes.',
+      STALE_REVISION: 'Settings changed elsewhere. Refresh and cancel edits to load the latest saved values.',
+      NO_LAST_GOOD: 'There is no last good revision to restore.',
+      BODY_TOO_LARGE: 'The configuration exceeds the size limit.',
+      INVALID_PORTABLE_FILE: 'Choose a valid version 2 portable settings JSON file of up to 4 KB.'
+    }[error.code] || 'Configuration request unconfirmed. Refresh to check the saved revision.'
+  }
+
+  async function configTask(task) {
+    if (!snapshot || !configuration || busy) return
     busy = true
     updateEditor()
-    let message
     try {
-      await request('/api/settings', { revision: editingRevision, values: draft() })
-      editingRevision = undefined
-      message = 'Settings saved. Names and layout updated. Restart the MCP connection to use the new defaults.'
+      await task()
     } catch (error) {
-      message = error.code === 'STALE_REVISION' ? 'Settings changed elsewhere. Refresh and cancel edits to load the latest saved values.' :
-        error.code === 'INVALID_INPUT' ? 'Check for empty, duplicate or invalid names, a valid expected peer ID and a search limit from 1 to 50.' :
-          'Save unconfirmed. Refresh to check the saved revision. ' + error.message
+      if (error.code === 'STALE_REVISION') await fetchConfiguration()
+      settingsMessage(configError(error), true)
     } finally {
       busy = false
+      updateEditor()
     }
-    await refresh()
-    if (snapshot && editingRevision !== snapshot.settings.revision) $('settingsMessage').focus()
-    else if (snapshot) settingsMessage(message, true)
-    else $('notice').focus()
+  }
+
+  async function prepareReview(kind, input, trigger) {
+    if (!configuration || busy || editingRevision !== configuration.revision) return
+    closeReview()
+    await configTask(async () => {
+      const payload = { revision: editingRevision, ...await input() }
+      const candidate = await request('/api/config/preview', payload)
+      stageReview(kind, candidate, kind === 'restore' ? { revision: payload.revision } : payload, trigger)
+    })
+  }
+
+  async function applyReview() {
+    if (!configuration || $('applyConfig').disabled || !review) return
+    let saved = false
+    await configTask(async () => {
+      const { kind, payload } = review
+      const path = { edit: '/api/config', restore: '/api/config/restore', import: '/api/config/import' }[kind]
+      const body = kind === 'restore' ? payload : { ...payload, reviewRecovery: $('reviewRecovery').checked }
+      configuration = await request(path, body)
+      loadSettings()
+      showPreview(false)
+      saved = true
+    })
+    if (saved) {
+      await refresh()
+      if (snapshot && editingRevision === configuration?.revision) {
+        settingsMessage('Configuration saved. ' + configuration.notices.join(' '), true)
+      }
+    }
+  }
+
+  async function fetchConfiguration() {
+    try {
+      configuration = await request('/api/config')
+      if (editingRevision === undefined) loadSettings()
+    } catch (error) {
+      configuration = undefined
+      editingRevision = undefined
+      closeReview()
+      settingsMessage('Configuration unavailable. Refresh to retry. ' + error.message)
+    }
   }
 
   function page(name) {
@@ -265,7 +389,14 @@ function start() {
     const { heart, settings } = snapshot
     const { revision, incidentId, state, held, requested, evidence } = heart
     $('incident').hidden = !incidentId
-    if (incidentId !== previousId) showDetails(false)
+    if (incidentId !== previousId) {
+      showDetails(false)
+      $('incidentProcedure').open = false
+    }
+    const pinned = heart.recoveryProcedure
+    $('incidentProcedure').hidden = !incidentId || !pinned
+    $('incidentProcedureText').textContent = pinned?.markdown ?? ''
+    $('incidentProcedureDigest').textContent = pinned?.digest ?? ''
     if (!incidentId) return
     $('warning').textContent = settings.values.localName + ' · ' + state.toLowerCase().replaceAll('_', ' ')
     const down = Object.entries(evidence).filter(([,v]) => v === false).map(([key]) => key)
@@ -290,6 +421,7 @@ function start() {
     if (busy) return
     busy = true
     $('refresh').setAttribute('aria-busy', 'true')
+    if (snapshot) updateEditor()
     $('notice').textContent = change ? 'Saving decision…' : 'Refreshing…'
     let result = ''
     try {
@@ -305,7 +437,7 @@ function start() {
       snapshot = await request('/api/status', {})
       const tool = document.activeElement.dataset.tool
       renderOverview(snapshot)
-      if (editingRevision === undefined) loadSettings()
+      await fetchConfiguration()
       incident(previousId)
       catalog()
       activity()
@@ -324,8 +456,15 @@ function start() {
   }
 
   for (const [name, button] of Object.entries(nav)) button.onclick = () => page(name)
-  form.onsubmit = saveSettings
-  form.oninput = preview
+  form.onsubmit = event => {
+    event.preventDefault()
+    return prepareReview('edit', () => ({ values: draft(), reviewRecovery: false }), 'saveSettings')
+  }
+  form.oninput = () => {
+    preview()
+    closeReview()
+    updateEditor()
+  }
   $('previewSettings').onclick = () => showPreview($('settingsPreview').hidden)
   $('cancelSettings').onclick = () => {
     loadSettings()
@@ -333,8 +472,41 @@ function start() {
     settingsMessage('Draft discarded. Showing saved values.')
   }
   $('restoreSettings').onclick = () => {
-    writeDraft(snapshot.settings.previous)
-    settingsMessage('Previous values loaded for review. Save to restore them.')
+    if ($('restoreSettings').disabled) return
+    return prepareReview('restore', () => ({ values: configuration.previous, reviewRecovery: false }), 'restoreSettings')
+  }
+  $('importConfig').onchange = () => {
+    const file = $('importConfig').files[0]
+    $('importConfig').value = ''
+    if (!file) return
+    return prepareReview('import', async () => {
+      let document
+      try {
+        if (file.size <= 4096) document = JSON.parse(await file.text())
+      } catch { /* The same message covers malformed and unreadable files. */ }
+      if (!portableConfig(document)) {
+        throw Object.assign(Error('Invalid portable settings file'), { code: 'INVALID_PORTABLE_FILE' })
+      }
+      return { document, reviewRecovery: false }
+    }, 'importConfig')
+  }
+  $('exportConfig').onclick = () => configTask(async () => {
+    const exported = await request('/api/config/export')
+    if (!portableConfig(exported)) throw Error('Invalid portable settings')
+    const blob = new Blob([JSON.stringify(exported, null, 2) + '\n'], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = element('a')
+    link.href = url
+    link.download = 'MCP-Settings.json'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    settingsMessage('Portable settings exported.')
+  })
+  $('reviewRecovery').onchange = updateEditor
+  $('applyConfig').onclick = applyReview
+  $('cancelReview').onclick = () => {
+    closeReview(true)
+    updateEditor()
   }
   $('viewAll').onclick = () => page('Activity')
   $('openTools').onclick = () => page('Toolbox')

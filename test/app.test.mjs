@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, readFileSync, linkSync, chmodSync, statSync, renameSync, copyFileSync, existsSync, readdirSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, linkSync, chmodSync, statSync, renameSync, copyFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync, execFile } from 'node:child_process'
@@ -11,11 +11,13 @@ import { Catalog } from '../src/catalog.mjs'
 import { Incidents } from '../src/incidents.mjs'
 
 function fixture(t) {
-  const stateDir = mkdtempSync(join(tmpdir(), 'twin-app-'))
+  const root = mkdtempSync(join(tmpdir(), 'twin-app-'))
+  const stateDir = join(root,'state')
+  mkdirSync(stateDir,{mode:0o700})
   const apps = []
   t.after(() => {
     for (const app of apps) app.close()
-    rmSync(stateDir, { recursive: true, force: true })
+    rmSync(root, { recursive: true, force: true })
   })
   function open(machine = 'Atlas-7', compact = false) {
     const app = createApp({machine, stateDir, compact})
@@ -445,12 +447,13 @@ test('resolving a conflict to a disabled branch preserves its comment state',asy
 })
 
 test('a fresh MCP worker activates display and search defaults without trusting a peer hint',async t=>{
-  const stateDir=mkdtempSync(join(tmpdir(),'twin-profile-'))
+  const root=mkdtempSync(join(tmpdir(),'twin-profile-'))
+  const stateDir=join(root,'state')
   const machine='Harbor_42'
   const apps=[]
   t.after(()=>{
     for (const app of apps.reverse()) app.close()
-    rmSync(stateDir,{recursive:true,force:true})
+    rmSync(root,{recursive:true,force:true})
   })
   const first=createApp({machine,stateDir})
   apps.push(first)

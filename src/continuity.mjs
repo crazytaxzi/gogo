@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto'
-import { lstatSync, mkdirSync, realpathSync } from 'node:fs'
-import { join, relative } from 'node:path'
+import { randomUUID, randomBytes, createCipheriv, createDecipheriv, createHash, createHmac, timingSafeEqual } from 'node:crypto'
+import { lstatSync, mkdirSync, realpathSync, openSync, closeSync } from 'node:fs'
+import { join, relative, isAbsolute, dirname, basename, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 
 const required = {
@@ -49,7 +49,24 @@ function verify(path,name,machine,token) {
 // that leaves partial stores never authorizes another installation over them.
 import { openSettings } from './settings.mjs'
 
-export function openState(stateDir,machine,initialize) {
+import { canonical } from './operations.mjs'
+
+function seal(key,value,context) {
+  const iv=randomBytes(12)
+  const cipher=createCipheriv('aes-256-gcm',key,iv)
+  cipher.setAAD(Buffer.from(context))
+  return Buffer.concat([iv,cipher.update(canonical(value),'utf8'),cipher.final(),cipher.getAuthTag()])
+}
+function unseal(key,bytes,context) {
+  const data=Buffer.from(bytes)
+  const cipher=createDecipheriv('aes-256-gcm',key,data.subarray(0,12))
+  cipher.setAAD(Buffer.from(context))
+  cipher.setAuthTag(data.subarray(-16))
+  return JSON.parse(Buffer.concat([cipher.update(data.subarray(12,-16)),cipher.final()]))
+}
+const digestOf=value=>createHash('sha256').update(canonical(value)).digest('hex')
+
+export function openState(stateDir,machine,initialize,writeWitnessPath) {
   mkdirSync(stateDir,{recursive:true,mode:0o700})
   const dir = inspect(stateDir)
   check(dir.isDirectory() && owned(dir) && (!process.getuid || !(dir.mode & 0o077n)),'UNSAFE_STATE')
@@ -57,6 +74,12 @@ export function openState(stateDir,machine,initialize) {
   const path = name=>join(root,name+'.sqlite')
   const all = [...names,'continuity']
   const files = all.flatMap(name=>suffixes.map(suffix=>path(name)+suffix))
+  const requested=writeWitnessPath??(root+'.write-witness.sqlite')
+  check(typeof requested==='string' && isAbsolute(requested),'INVALID_CONFIG')
+  const anchor=join(realpathSync(dirname(requested)),basename(requested))
+  const distance=relative(root,anchor)
+  check(distance==='..' || distance.startsWith('..'+sep) || isAbsolute(distance),'INVALID_CONFIG')
+  files.push(...suffixes.map(suffix=>anchor+suffix))
   for (const file of files) {
     const stat = inspect(file)
     check(!stat || (stat.isFile() && owned(stat) && stat.nlink===1n),'UNSAFE_STATE')
@@ -75,7 +98,7 @@ export function openState(stateDir,machine,initialize) {
     const id = fileId(candidate)
     return id!==undefined && files.some(file=>fileId(file)===id)
   }
-  let db
+  let db,external
   try {
     // Observe the marker last: a simultaneous first startup creates it before any stores.
     const partial = ['operations','catalog'].some(name=>suffixes.some(suffix=>inspect(path(name)+suffix)))
@@ -111,11 +134,109 @@ export function openState(stateDir,machine,initialize) {
     // This journal is independent of the operations ledger. A successful INSERT
     // is committed before dispatch, even if the process dies before the ledger claim.
     const lookup = db.prepare('SELECT digest FROM claims WHERE operationId=?')
-    const claim = db.prepare('INSERT INTO claims VALUES(?,?) ON CONFLICT(operationId) DO NOTHING')
+    const claim = db.prepare('INSERT INTO claims VALUES(?,?)')
+    db.exec('CREATE TABLE IF NOT EXISTS write_anchor(token TEXT PRIMARY KEY,file TEXT NOT NULL,path TEXT NOT NULL,key BLOB NOT NULL) STRICT')
+    if (!installed) {
+      check(!inspect(anchor),'STATE_DISCONTINUITY')
+      closeSync(openSync(anchor,'wx',0o600))
+      external=new DatabaseSync(anchor,{timeout:5000})
+      const token=randomUUID()
+      external.exec(`PRAGMA synchronous=FULL;
+        CREATE TABLE writer(token TEXT PRIMARY KEY, generation INTEGER NOT NULL) STRICT;
+        CREATE TABLE effects(id TEXT PRIMARY KEY,digest TEXT NOT NULL,input BLOB NOT NULL,outcome BLOB) STRICT`)
+      external.prepare('INSERT INTO writer VALUES(?,1)').run(token)
+      db.prepare('INSERT INTO write_anchor VALUES(?,?,?,?)').run(token,fileId(anchor),anchor,randomBytes(32))
+    }
+    const binding=db.prepare('SELECT * FROM write_anchor').get()
+    const bound=binding && binding.path===anchor && binding.file===fileId(anchor)
+    if (binding && !bound) files.push(...suffixes.map(suffix=>binding.path+suffix))
+    if (bound && !external) external=new DatabaseSync(anchor,{timeout:5000})
+    const writer=()=>external?.prepare('SELECT generation FROM writer WHERE token=?').get(binding.token)
+    let generation=writer()?.generation
+    const guard=()=>{
+      assertPresent()
+      check(bound && generation && binding.file===fileId(anchor),'RECONCILIATION_REQUIRED')
+      check(writer()?.generation===generation,'STALE_WRITER')
+    }
+    function locked(fn) {
+      guard()
+      external.exec('BEGIN IMMEDIATE')
+      try {
+        guard()
+        const value=fn()
+        external.exec('COMMIT')
+        return value
+      } catch (e) {
+        if (external.isTransaction) external.exec('ROLLBACK')
+        throw e
+      }
+    }
+    const effect=id=>external?.prepare('SELECT * FROM effects WHERE id=?').get(id)
+    function inspectClaim(id,ops) {
+      const entry=effect(id), receipt=ops.status(id)
+      check(entry && receipt && entry.digest===receipt.digest && entry.digest===lookup.get(id)?.digest,'OPERATION_UNKNOWN')
+      const intent=unseal(binding.key,entry.input,entry.digest)
+      const {request}=intent
+      check(digestOf(request)===entry.digest && id===request.operationId &&
+        ['target','owner','tool','revision'].every(k=>receipt[k]===request[k]),'OPERATION_UNKNOWN')
+      check(receipt.createdAt===intent.createdAt,'OPERATION_UNKNOWN')
+      const saved=entry.outcome && unseal(binding.key,entry.outcome,entry.digest+'/outcome')
+      const outcome=saved?.value
+      if (receipt.state==='COMPLETED') check(outcome && saved.completedAt===receipt.completedAt &&
+        canonical(outcome)===canonical(receipt.result),'OPERATION_UNKNOWN')
+      return {receipt,intent,outcome}
+    }
+    function verifyHistory(ops) {
+      const entries=external.prepare('SELECT id FROM effects').all()
+      check(entries.length===ops.count() && entries.length===db.prepare('SELECT count(*) AS n FROM claims').get().n,
+        'RECONCILIATION_REQUIRED')
+      for (const {id} of entries) {
+        const {receipt}=inspectClaim(id,ops)
+        check(receipt.state==='COMPLETED','RECONCILIATION_REQUIRED')
+      }
+    }
+    const providerMac=(digest,result)=>createHmac('sha256',binding.key)
+      .update(canonical(['provider receipt v1',digest,result])).digest('hex')
     const witness = {
+      sign:providerMac,
+      verify:(digest,result,mac)=>typeof mac==='string' && /^[a-f0-9]{64}$/.test(mac) &&
+        timingSafeEqual(Buffer.from(mac,'hex'),Buffer.from(providerMac(digest,result),'hex')),
       digest:id=>lookup.get(id)?.digest,
-      reserve:(id,digest)=>claim.run(id,digest).changes===1,
-      close:()=>db.close()
+      has:id=>!!effect(id),
+      inspect:(id,ops)=>{guard();return inspectClaim(id,ops)},
+      reserve:(request,handler,ops,observe)=>locked(()=>{
+        const id=request.operationId
+        if (effect(id)) return false
+        verifyHistory(ops)
+        const digest=ops.digest(request)
+        const intent={request,handler,createdAt:new Date().toISOString(),precondition:observe(),nonce:randomBytes(16).toString('hex')}
+        external.prepare('INSERT INTO effects VALUES(?,?,?,NULL)').run(id,digest,seal(binding.key,intent,digest))
+        claim.run(id,digest)
+        return intent.createdAt
+      }),
+      seal:(id,digest,value,completedAt)=>locked(()=>{
+        const entry=effect(id)
+        check(entry?.digest===digest,'OPERATION_UNKNOWN')
+        const context=digest+'/outcome'
+        if (entry.outcome) {
+          const saved=unseal(binding.key,entry.outcome,context)
+          check(canonical(saved.value)===canonical(value),'OPERATION_UNKNOWN')
+          return saved.completedAt
+        }
+        external.prepare('UPDATE effects SET outcome=? WHERE id=?').run(seal(binding.key,{value,completedAt},context),id)
+        return completedAt
+      }),
+      dispatch:(id,ops,invoke)=>locked(()=>{
+        const {intent,receipt,outcome}=inspectClaim(id,ops)
+        check(receipt.state==='UNKNOWN' && !outcome,'OPERATION_UNKNOWN')
+        return invoke(intent)
+      }),
+      fence:ops=>{const next=locked(()=>{
+        verifyHistory(ops)
+        return external.prepare('UPDATE writer SET generation=generation+1 WHERE token=? RETURNING generation')
+          .get(binding.token).generation
+      });generation=next;return next},
+      close:()=>{external?.close();db.close()}
     }
     const settings = openSettings(db,machine,assertPresent)
     const result = initialize(path,witness)
@@ -137,6 +258,7 @@ export function openState(stateDir,machine,initialize) {
     assertPresent()
     return {...result,assertPresent,protectedPath,witness,settings}
   } catch (error) {
+    external?.close()
     db?.close()
     if (error.code==='ERR_SQLITE_ERROR' || error instanceof SyntaxError) check(false)
     throw error

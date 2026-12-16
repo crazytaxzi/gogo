@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
+import { dirname, join } from 'node:path'
+import { pinRecovery, validId } from './settings.mjs'
 
 const fields = ['service', 'internet', 'peer']
 const report = 'incident_report'
@@ -26,14 +28,15 @@ function classify({ evidence, held, requested, incidentId }) {
   return 'SUSPECT'
 }
 
-import { validId } from './settings.mjs'
-
 export class Incidents {
   #db
+  #marker
+  #claim
 
   constructor(file, machine) {
     if (!validId(machine) || typeof file !== 'string' || !file)
       fail('INVALID_INPUT')
+    this.#marker = file===':memory:' ? null : join(dirname(file),'continuity.sqlite')
     this.#db = new DatabaseSync(file)
     try {
       this.#db.exec(`
@@ -45,6 +48,9 @@ export class Incidents {
           seq INTEGER PRIMARY KEY, incident TEXT, revision INTEGER, decision TEXT, data TEXT NOT NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS one_reply ON journal(incident,revision) WHERE decision IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS write_receipts (
+          digest TEXT PRIMARY KEY, result TEXT NOT NULL, mac TEXT NOT NULL
+        ) STRICT;
         CREATE TABLE IF NOT EXISTS outbox (
           seq INTEGER PRIMARY KEY, incident TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL, obsolete INTEGER DEFAULT 0
         );
@@ -96,7 +102,11 @@ export class Incidents {
       if (!changed && now === last) return
       state.evidence = evidence
       state.observedAt = at
-      if (!state.incidentId && fields.some(k => evidence[k] === false)) state.incidentId = randomUUID()
+      if (!state.incidentId && fields.some(k => evidence[k] === false)) {
+        state.incidentId = randomUUID()
+        const installed = this.#db.prepare("SELECT 1 FROM sqlite_master WHERE name='twin_identity'").get()
+        state.recoveryProcedure = pinRecovery(this.#marker,state.machine,installed)
+      }
       state.healthyChecks = state.incidentId && fields.every(k => evidence[k]) ? state.healthyChecks + 1 : 0
       this.#record(state, at, changed)
     })
@@ -106,7 +116,7 @@ export class Incidents {
     const at = validate(input, ['incidentId', 'revision', 'decision'], now)
     const { incidentId, revision, decision } = input
     if (typeof incidentId !== 'string' || !incidentId || !Number.isSafeInteger(revision) || revision < 0 ||
-        !['hold', 'help', 'release'].includes(decision)) fail('INVALID_INPUT')
+        !['hold','release','help'].includes(decision)) fail('INVALID_INPUT')
     return this.#transaction(state => {
       const previous = this.#db.prepare('SELECT decision FROM journal WHERE incident=? AND revision=? AND decision IS NOT NULL')
         .get(incidentId, revision)
@@ -116,15 +126,37 @@ export class Incidents {
       state.held = decision === 'hold'
       state.requested = decision === 'help'
       this.#record(state, at, true, decision)
-    })
+    },this.#claim)
   }
 
-  #transaction(apply) {
+  withClaim(digest,sign,action) {
+    if (this.#claim || typeof digest!=='string' || !/^[a-f0-9]{64}$/.test(digest) ||
+        typeof sign!=='function' || typeof action!=='function') fail('INVALID_INPUT')
+    this.#claim = {digest,sign}
+    try { return action() } finally { this.#claim = undefined }
+  }
+
+  receipt(digest,verify) {
+    const row = this.#db.prepare('SELECT result,mac FROM write_receipts WHERE digest=?').get(digest)
+    if (!row) return undefined
+    try {
+      const result = JSON.parse(row.result)
+      if (verify(result,row.mac)===true) return result
+    } catch {}
+    fail('OPERATION_UNKNOWN')
+  }
+
+  #transaction(apply,claim) {
     this.#db.exec('BEGIN IMMEDIATE')
     try {
       const state = this.current()
       apply(state)
       this.#db.prepare('UPDATE supervisor SET data=? WHERE singleton=1').run(JSON.stringify(state))
+      if (claim) {
+        const mac = claim.sign(state)
+        if (typeof mac!=='string' || !/^[a-f0-9]{64}$/.test(mac)) fail('OPERATION_UNKNOWN')
+        this.#db.prepare('INSERT INTO write_receipts VALUES(?,?,?)').run(claim.digest,JSON.stringify(state),mac)
+      }
       this.#db.exec('COMMIT')
       return state
     } catch (error) {
@@ -134,9 +166,12 @@ export class Incidents {
   }
 
   #record(state, at, changed, decision = null) {
-    const { machine, incidentId, revision, held } = state
+    const { machine, incidentId, revision, held, recoveryProcedure } = state
     const closed = state.healthyChecks >= closureChecks
-    if (closed) Object.assign(state, { incidentId: null, held: false, requested: false, healthyChecks: 0 })
+    if (closed) {
+      Object.assign(state, { incidentId: null, held: false, requested: false, healthyChecks: 0 })
+      delete state.recoveryProcedure
+    }
     const next = classify(state)
     let result
     // Keep a pending decision valid through repeated identical observations.
@@ -153,7 +188,7 @@ export class Incidents {
           .run(incidentId, report, JSON.stringify(record))
       }
     }
-    const entry = { ...state, incidentId, at, decision, previousRevision: revision, closed, result }
+    const entry = { ...state, incidentId, recoveryProcedure, at, decision, previousRevision: revision, closed, result }
     this.#db.prepare('INSERT INTO journal(incident,revision,decision,data) VALUES(?,?,?,?)')
       .run(incidentId, revision, decision, JSON.stringify(entry))
   }

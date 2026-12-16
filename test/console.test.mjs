@@ -12,12 +12,13 @@ import { createApp } from '../src/app.mjs'
 import { Incidents } from '../src/incidents.mjs'
 
 function temporaryState(t) {
-  const stateDir = mkdtempSync(join(tmpdir(),'twin-console-'))
+  const root = mkdtempSync(join(tmpdir(),'twin-console-'))
+  const stateDir = join(root,'state')
   const cleanups = []
   t.after(async()=>{
     try {
       for (const close of cleanups.reverse()) await close()
-    } finally { rmSync(stateDir,{recursive:true,force:true}) }
+    } finally { rmSync(root,{recursive:true,force:true}) }
   })
   return {stateDir,cleanup:fn=>cleanups.push(fn)}
 }

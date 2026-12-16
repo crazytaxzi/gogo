@@ -13,7 +13,7 @@ $state=Join-Path $run 'state directory'
 $cwd=Join-Path $run 'empty working directory'
 New-Item -ItemType Directory -Path $state,$cwd -Force | Out-Null
 
-function Start-Foreground($machine,$directory,[switch]$Compact){
+function Start-Foreground($machine,$directory,[switch]$Compact,[string]$Witness){
     $start=New-Object Diagnostics.ProcessStartInfo
     $start.FileName=$Executable
     $start.WorkingDirectory=$cwd
@@ -22,6 +22,7 @@ function Start-Foreground($machine,$directory,[switch]$Compact){
     $start.RedirectStandardInput=$start.RedirectStandardOutput=$start.RedirectStandardError=$true
     $start.Arguments="--foreground --service-name Twin.QA --machine $machine --state ""$directory"" --pipe $pipe"
     if($Compact){$start.Arguments+=' --compact'}
+    if($Witness){$start.Arguments+=' --write-witness "'+$Witness+'"'}
     $start.EnvironmentVariables['PATH']=''
     $start.EnvironmentVariables['NODE_OPTIONS']='--invalid-test-flag'
     return [Diagnostics.Process]::Start($start)
@@ -30,8 +31,8 @@ function Stop-TestProcess($process){
     if(!$process.HasExited){$process.Kill()}
     $process.Dispose()
 }
-function Test-Rejected($machine,$directory,$expected){
-    $process=Start-Foreground $machine $directory
+function Test-Rejected($machine,$directory,$expected,$witness){
+    $process=Start-Foreground $machine $directory -Witness $witness
     try {
         if(!$process.WaitForExit(18000)){throw "Unexpected listener or hang for $expected"}
         $output=$process.StandardOutput.ReadToEnd()
@@ -48,18 +49,25 @@ function Read-BoundedLine($reader){
     if(!$pending.Result){throw 'Unexpected EOF'}
     return $pending.Result
 }
-function Invoke-Request($id,$method,$parameters){
+function Invoke-Request($id,$method,$parameters,$expectedError){
     $request=@{jsonrpc='2.0';method=$method;params=$parameters}
     if($null -ne $id){$request.id=$id}
     $writer.WriteLine(($request | ConvertTo-Json -Depth 8 -Compress))
     if($null -eq $id){return}
     $reply=(Read-BoundedLine $reader) | ConvertFrom-Json
-    if($reply.jsonrpc -ne '2.0' -or $reply.id -ne $id -or $reply.error -or !$reply.result -or $reply.result.isError){
+    if($reply.jsonrpc -ne '2.0' -or $reply.id -ne $id -or $reply.error -or !$reply.result){
+        throw "$method failed"
+    }
+    if($expectedError){
+        if(!$reply.result.isError -or $reply.result.structuredContent.code -cne $expectedError){
+            throw "Expected $expectedError from $method"
+        }
+    } elseif($reply.result.isError){
         throw "$method failed"
     }
     return $reply.result
 }
-function Test-Stream([bool]$compact,[bool]$stop){
+function Test-Stream([bool]$compact,[bool]$stop,[switch]$MissingWitness){
     $client=[IO.Pipes.NamedPipeClientStream]::new('.', $pipe, [IO.Pipes.PipeDirection]::InOut,
         [IO.Pipes.PipeOptions]::Asynchronous, [Security.Principal.TokenImpersonationLevel]::Identification)
     try {
@@ -84,6 +92,17 @@ function Test-Stream([bool]$compact,[bool]$stop){
         if($names.Count -ne $count -or $names -cnotcontains $tool){throw 'Wrong tools'}
         $info=Invoke-Request 3 'tools/call' @{name=$tool;arguments=$arguments}
         if($info.structuredContent.machine -cne 'Atlas-7'){throw 'Wrong system info'}
+        if($MissingWitness){
+            $read=@{name='capabilities.describe';arguments=@{ref='host.file.read'}}
+            $before=(Invoke-Request 4 'tools/call' $read).structuredContent.revision
+            $write=@{name='capabilities.run';arguments=@{
+                ref='host.catalog.disable';target='Atlas-7';operationId='witness-absence-fixture'
+                args=@{id='file.read';expectedRevision=$before}
+            }}
+            Invoke-Request 5 'tools/call' $write 'RECONCILIATION_REQUIRED' | Out-Null
+            $after=(Invoke-Request 6 'tools/call' $read).structuredContent.revision
+            if($before -cne $after){throw 'Catalog changed without its witness'}
+        }
         if($stop){
             $process.StandardInput.Close()
             if(!$process.WaitForExit(8500) -or $process.ExitCode -ne 0){throw 'Active stop failed'}
@@ -191,7 +210,11 @@ try {
     }
     $Executable=(Get-Item -LiteralPath $Executable).FullName
     Write-Output "Executable $Executable"
+    $witness=Join-Path $run 'independent write witness.sqlite'
+    Test-Rejected Atlas-7 $state 'INVALID_CONFIG' 'relative-witness.sqlite'
     if($ExpectElevationRefusal){
+        Test-Rejected Atlas-7 $state 'UNSAFE_IDENTITY' $witness
+        if(Test-Path -LiteralPath $witness){throw 'Elevated preflight created a witness'}
         Test-Rejected Atlas-7 $state 'UNSAFE_IDENTITY'
         if(Get-ChildItem -LiteralPath $state -Force){throw 'Elevated preflight wrote state'}
         return
@@ -218,6 +241,27 @@ try {
         } finally { Stop-TestProcess $process }
     }
     Test-Rejected Borealis_2 $state 'PREFLIGHT_FAILED'
+    $witnessState=Join-Path $run 'explicit witness state'
+    New-Item -ItemType Directory -Path $witnessState | Out-Null
+    $process=Start-Foreground Atlas-7 $witnessState -Witness $witness
+    try {
+        if((Read-BoundedLine $process.StandardOutput) -cne "READY $pipe"){throw 'Explicit witness launch failed'}
+        Test-Stream $false $true
+    } finally { Stop-TestProcess $process }
+    if(!(Test-Path -LiteralPath $witness -PathType Leaf)){throw 'Explicit witness missing after enrollment'}
+    if(Test-Path -LiteralPath "$witnessState.write-witness.sqlite"){throw 'Explicit witness fell back to default'}
+    Move-Item -LiteralPath $witness -Destination "$witness.saved"
+    try {
+        $process=Start-Foreground Atlas-7 $witnessState -Witness $witness
+        try {
+            if((Read-BoundedLine $process.StandardOutput) -cne "READY $pipe"){throw 'Local reads unavailable without witness'}
+            Test-Stream $false $true -MissingWitness
+        } finally { Stop-TestProcess $process }
+        if(Test-Path -LiteralPath $witness){throw 'Missing witness was recreated'}
+        Write-Output 'Explicit witness forwarding and write refusal verified'
+    } finally {
+        if(!(Test-Path -LiteralPath $witness)){Move-Item -LiteralPath "$witness.saved" -Destination $witness}
+    }
     if(Get-ChildItem -LiteralPath $cwd -Force){throw 'Unexpected working directory files'}
     Write-Output 'PASS service foreground lifecycle'
 } finally {

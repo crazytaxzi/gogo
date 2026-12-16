@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,8 +17,10 @@ function check(status,...args) {
   return result
 }
 function fixture(t) {
-  const dir = mkdtempSync(join(tmpdir(),'twin check '))
-  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const root = mkdtempSync(join(tmpdir(),'twin check '))
+  t.after(()=>rmSync(root,{recursive:true,force:true}))
+  const dir = join(root,'state')
+  mkdirSync(dir,{mode:0o700})
   return dir
 }
 

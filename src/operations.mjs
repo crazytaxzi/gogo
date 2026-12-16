@@ -38,7 +38,7 @@ function record(value) {
 
 // Build JSON without invoking getters, toJSON or other user callbacks. Reject
 // lossy conversions so distinct invalid inputs cannot alias a valid receipt.
-function canonical(value, ancestors = new Set()) {
+export function canonical(value, ancestors = new Set()) {
   if (value === null || typeof value === 'boolean' || typeof value === 'string' || Number.isFinite(value)) {
     return JSON.stringify(value);
   }
@@ -133,6 +133,8 @@ export class Operations {
     return prepare(input, this.#machine).digest;
   }
 
+  count() { return this.#db.prepare('SELECT count(*) AS n FROM operations').get().n; }
+
   status(operationId) {
     requireValid(identifier(operationId));
     const row = this.#db.prepare('SELECT * FROM operations WHERE operationId = ?').get(operationId);
@@ -163,7 +165,7 @@ export class Operations {
     return { result: receipt.result };
   }
 
-  async #complete(request, getResult) {
+  async #complete(request, getResult, seal) {
     try {
       const serialized = canonical(await getResult());
       const response = JSON.parse(serialized);
@@ -171,10 +173,12 @@ export class Operations {
       const result = retained === response ? serialized : canonical(retained);
       // A concurrent verifier may win the race. Only the winner may
       // return a transient preview to its caller.
+      const now = new Date().toISOString();
+      const completedAt = seal?.(JSON.parse(result),now) ?? now;
       const { changes } = this.#db.prepare(`
         UPDATE operations SET result = ?, completedAt = ?
         WHERE operationId = ? AND digest = ? AND result IS NULL
-      `).run(result, new Date().toISOString(), request.operationId, request.digest);
+      `).run(result, completedAt, request.operationId, request.digest);
       if (changes === 1) return response;
       const receipt = this.#existing(request);
       requireValid(receipt.state === 'COMPLETED', 'OPERATION_UNKNOWN');
@@ -184,7 +188,7 @@ export class Operations {
     }
   }
 
-  async execute(input, callback) {
+  async execute(input, callback, seal, createdAt = new Date().toISOString()) {
     requireValid(typeof callback === 'function');
     const request = prepare(input, this.#machine);
     const { operationId, target, owner, tool, revision, digest, args } = request;
@@ -193,8 +197,8 @@ export class Operations {
     const { changes } = this.#db.prepare(`
       INSERT INTO operations(operationId, target, owner, tool, revision, digest, createdAt)
       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(operationId) DO NOTHING
-    `).run(operationId, target, owner, tool, JSON.stringify(revision), digest, new Date().toISOString());
-    if (changes === 1) return this.#complete(request, () => callback(args));
+    `).run(operationId, target, owner, tool, JSON.stringify(revision), digest, createdAt);
+    if (changes === 1) return this.#complete(request, () => callback(args), seal);
     const receipt = this.#existing(request);
     requireValid(receipt.state === 'COMPLETED', 'OPERATION_UNKNOWN');
     return receipt.result;
@@ -202,7 +206,7 @@ export class Operations {
 
   // Internal only. The trusted verifier checks a provider receipt or the
   // actual postcondition. No negative observation ever releases a claim.
-  async reconcile(input, verify) {
+  async reconcile(input, verify, seal) {
     requireValid(typeof verify === 'function');
     const request = prepare(input, this.#machine);
     const receipt = this.#existing(request);
@@ -211,6 +215,6 @@ export class Operations {
       const evidence = await verify(receipt, request.args);
       requireValid(record(evidence) && evidence.verified === true && Object.hasOwn(evidence, 'result'));
       return evidence.result;
-    });
+    }, seal);
   }
 }

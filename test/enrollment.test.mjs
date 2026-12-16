@@ -29,14 +29,27 @@ export function identity(machine) {
   const cert=new X509Certificate(Buffer.from(der,'base64'))
   return {member:{machine,role:'twin',cert:cert.toString()},pin:cert.fingerprint256,pfx:Buffer.from(pfx,'base64')}
 }
+function fixture(t,prefix) {
+  const root=mkdtempSync(join(tmpdir(),prefix))
+  const apps=[]
+  t.after(()=>{
+    try { for (const app of apps.reverse()) app.close() }
+    finally { rmSync(root,{recursive:true,force:true}) }
+  })
+  return {root,open(machine,name='state') {
+    const app=createApp({machine,stateDir:join(root,name)})
+    apps.push(app)
+    return app
+  }}
+}
+
 export const control=(local,peer)=>({version:1,role:'twin',localPin:local.pin,peerPin:peer.pin,pfx:local.pfx})
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
   test('local approval checks roles, collisions, previous pin and retired identity',t=>{
-    const root=mkdtempSync(join(tmpdir(),'enroll-'))
+    const {root,open}=fixture(t,'enroll-')
     const a=identity('Atlas-7'), b=identity('Borealis_2'), c=identity('Cygnus')
-    const app=createApp({machine:a.member.machine,stateDir:root})
-    t.after(()=>{app.close();rmSync(root,{recursive:true,force:true})})
+    const app=open(a.member.machine)
     assert.deepEqual(app.register(a.member),{local:a.pin})
     assert.deepEqual(app.register(a.member),{local:a.pin})
     assert.throws(()=>app.register({...c.member,machine:a.member.machine}),{code:'LOCAL_IDENTITY_MISMATCH'})
@@ -57,7 +70,7 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
     assert.throws(()=>attach({...control(a,c),version:2}),{code:'IDENTITY_REQUIRED'})
     assert.throws(()=>attach({...control(a,c),role:'worker'}),{code:'IDENTITY_REQUIRED'})
     assert.throws(()=>attach({...control(a,c),pfx:undefined}),{code:'IDENTITY_REQUIRED'})
-    const restored=new DatabaseSync(join(root,'continuity.sqlite'))
+    const restored=new DatabaseSync(join(root,'state','continuity.sqlite'))
     try {
       restored.exec('BEGIN IMMEDIATE')
       restored.prepare("UPDATE enrolled_members SET active=0 WHERE slot='peer'").run()
@@ -67,10 +80,9 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
     assert.throws(()=>attach(control(a,c)),{code:'IDENTITY_REQUIRED'})
   })
   test('TLS negotiation and reciprocal role, target and receipt precede LINK data',async t=>{
-    const root=mkdtempSync(join(tmpdir(),'admission-'))
+    const {open}=fixture(t,'admission-')
     const [client,server]=[identity('East'),identity('West')].sort((a,b)=>a.pin<b.pin?-1:1)
-    const app=createApp({machine:server.member.machine,stateDir:root})
-    t.after(()=>{app.close();rmSync(root,{recursive:true,force:true})})
+    const app=open(server.member.machine)
     app.enroll(server.member,client.member,null)
     const from=client.member.machine,to=server.member.machine
     for (const [alpn,proof,ack] of [
@@ -99,11 +111,10 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href===import.meta.url) {
     }
   })
   test('captured TLS bytes and an unapproved key cannot establish a fresh link',async t=>{
-    const root=mkdtempSync(join(tmpdir(),'session-'))
+    const {open}=fixture(t,'session-')
     const a=identity('Atlas-7'),b=identity('Borealis_2'),c=identity('Cygnus')
-    const first=createApp({machine:a.member.machine,stateDir:join(root,'a')})
-    const second=createApp({machine:b.member.machine,stateDir:join(root,'b')})
-    t.after(()=>{first.close();second.close();rmSync(root,{recursive:true,force:true})})
+    const first=open(a.member.machine,'a')
+    const second=open(b.member.machine,'b')
     first.enroll(a.member,b.member,null)
     second.enroll(b.member,a.member,null)
     const left=new PassThrough(),right=new PassThrough(),received=[]

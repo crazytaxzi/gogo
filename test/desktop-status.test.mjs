@@ -45,7 +45,7 @@ test('native observation transport stays bounded, private and fresh',
     server.listen('\\\\.\\pipe\\'+name)
     await once(server,'listening')
     child=spawn(process.execPath,[fileURLToPath(new URL('../src/main.mjs',import.meta.url)),
-      '--machine','Atlas-7','--state',folder],
+      '--machine','Atlas-7','--state',join(folder,'state')],
       {windowsHide:true,env:{...process.env,TWIN_SESSION_CHANNEL:name}})
     finished=once(child,'exit')
     const lines=createInterface({input:child.stdout,crlfDelay:Infinity})[Symbol.asyncIterator]()

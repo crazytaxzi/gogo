@@ -8,7 +8,7 @@ import { Incidents } from './incidents.mjs'
 import { Operations, resolveTarget } from './operations.mjs'
 import { validId, validPeer } from './settings.mjs'
 import { createProtocol } from './protocol.mjs'
-import { tools } from './tools.mjs'
+import { tools, filePrecondition, filePostcondition } from './tools.mjs'
 
 function check(ok, code='INVALID_INPUT') {
   if (!ok) throw Object.assign(new Error(code),{code})
@@ -170,7 +170,7 @@ function verifyCatalog(packet,handlers,internal) {
 
 export function createApp(options) {
   check(record(options) && Reflect.ownKeys(options).every(key=>
-    ['machine','stateDir','compact','desktopStatus','peerMachine'].includes(key)),'INVALID_CONFIG')
+    ['machine','stateDir','compact','desktopStatus','peerMachine','writeWitnessPath'].includes(key)),'INVALID_CONFIG')
   check(options.desktopStatus===undefined || typeof options.desktopStatus==='function','INVALID_CONFIG')
   const {machine,stateDir} = options
   check(validId(machine) && (options.compact===undefined || typeof options.compact==='boolean') &&
@@ -191,9 +191,8 @@ export function createApp(options) {
         const operations = new Operations(path('operations'),machine)
         stores.push(operations)
         const internal = management(operationId=>{
-          const receipt = operations.status(operationId)
-          check(receipt?.digest===claims.digest(operationId),'OPERATION_UNKNOWN')
-          return receipt
+          if (!operations.status(operationId) && !claims.has(operationId) && !claims.digest(operationId)) return null
+          return claims.inspect(operationId,operations).receipt
         },incidents,options.desktopStatus)
         const handlers = new Map([...io,...internal])
         const catalog = new Catalog(path('catalog'),machine,[...handlers.keys()])
@@ -206,7 +205,7 @@ export function createApp(options) {
           }
         }
         return {incidents,operations,internal,handlers,catalog}
-      })
+      },options.writeWitnessPath)
 
     stores.push(witness)
     const {serverTitle,searchLimit,compact:preferredCompact} = settings.current().values
@@ -224,14 +223,34 @@ export function createApp(options) {
         if (wait) await delay(wait)
         const receipt = operations.status(request.operationId)
         if (!receipt) continue
-        check(receipt.digest===witness.digest(request.operationId),'OPERATION_UNKNOWN')
+        const {intent,outcome}=witness.inspect(request.operationId,operations)
+        const original={...request,revision:receipt.revision}
+        check(operations.digest(original)===receipt.digest,'OPERATION_CONFLICT')
         if (receipt.state!=='COMPLETED' && wait!==50) continue
+        if (receipt.state!=='COMPLETED') {
+          await operations.reconcile(original,()=>{
+            let result=outcome
+            if (!result) {
+              const value=verifyEffect(intent,receipt.digest)
+              check(value!==undefined,'OPERATION_UNKNOWN')
+              result={value}
+            }
+            return {verified:true,result}
+          }, (value,at)=>witness.seal(request.operationId,receipt.digest,value,at))
+        }
         const prior = operations.replay(request)
         check(prior,'OPERATION_UNKNOWN')
         check(!prior.result.declined,prior.result.declined)
         return prior.result.value
       }
       check(false,'OPERATION_UNKNOWN')
+    }
+
+    function verifyEffect(intent,digest) {
+      const verify=(value,mac)=>witness.verify(digest,value,mac)
+      if (intent.handler.startsWith('catalog.')) return catalog.receipt(digest,verify)
+      if (intent.handler.startsWith('file.')) return filePostcondition(intent)
+      if (intent.handler==='incident.decide') return incidents.receipt(digest,verify)
     }
 
     let enrollment
@@ -310,14 +329,14 @@ export function createApp(options) {
       }
       const args = params.args??{}
       const request = {operationId:params.operationId,owner:'local-owner',target,tool:id,args}
-      if (mode==='run' && (operations.status(request.operationId) || witness.digest(request.operationId)))
+      if (mode==='run' && (operations.status(request.operationId) || witness.digest(request.operationId) || witness.has(request.operationId)))
         return replay(request)
       const row = catalog.get(id)
       check(row && !row.deleted,'TOOL_NOT_FOUND')
       check(!row.conflict,'CONFLICT')
       check(row.enabled,'TOOL_DISABLED')
       const tool = implementation(row)
-      const invoke = input => internal.has(id)?tool.invoke(input,catalog):tool.invoke(input)
+      const invoke = (input,context) => internal.has(id)?tool.invoke(input,catalog):tool.invoke(input,context)
       if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],
         inputSchema:structuredClone(tool.inputSchema)}
       check(mode==='read'?tool.readOnly:!tool.readOnly,mode==='read'?'READ_ONLY_REQUIRED':'WRITE_REQUIRED')
@@ -330,19 +349,29 @@ export function createApp(options) {
         return tool.id==='system.info'?{...result,machine}:result
       }
       const claim = {...request,revision:row.revision}
-      if (!witness.reserve(request.operationId,operations.digest(claim))) return replay(request)
+      const digest=operations.digest(claim)
+      const createdAt=witness.reserve(claim,tool.id,operations,()=>filePrecondition(tool.id,args))
+      if (!createdAt) return replay(request)
       const outcome = await operations.execute(claim,async input=>{
-        try { return {value:await invoke(input)} }
+        try {
+          const value=await witness.dispatch(request.operationId,operations,intent=>{
+            if (input.path && isAbsolute(input.path)) check(!protectedPath(input.path),'PROTECTED_STATE')
+            const provider=tool.id.startsWith('catalog.')?catalog:tool.id==='incident.decide'?incidents:null
+            const apply=()=>invoke(input,intent)
+            return provider?provider.withClaim(digest,result=>witness.sign(digest,result),apply):apply()
+          })
+          return {value}
+        }
         catch (error) {
           if (!refusals.has(error.code)) throw error
           return {declined:error.code}
         }
-      })
+      },(value,at)=>witness.seal(request.operationId,digest,value,at),createdAt)
       check(!outcome.declined,outcome.declined)
       return outcome.value
     }
     return {
-      dispatch,attachPeer,settings,close,
+      dispatch,attachPeer,settings,close,fenceWriter:()=>witness.fence(operations),
       register:local=>trustedEnrollment().register(local),
       enroll:(local,remote,previous)=>trustedEnrollment().enroll(local,remote,previous),
       handle:createProtocol({machine,compact,dispatch,title:serverTitle,searchLimit,getPeerId})

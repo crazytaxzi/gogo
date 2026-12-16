@@ -4,10 +4,14 @@
 
 This repository is an engineering checkpoint. The native and browser consoles share local preferences. The package checks cover the settings payload and Windows engineering entry points. Local incident decisions and queued reports have regression coverage. The enrollment and durable identity checkpoint (B03) passed engineering tests, including packaged replay. The work below includes physical pairing and release qualification on both Windows hosts.
 
+**B04 source checkpoint passed.** Setup and both consoles share a versioned configuration with validated edits, a portable export, last-good restore, reconnect notices and reviewed recovery procedures pinned to new incidents.
+
+**B05 source checkpoint passed.** Durable claims, authenticated receipts and writer fencing passed source verification. The suite passed 133 tests with one expected POSIX-only skip on Windows. Packaged broker and stdio replay passed in both MCP profiles. Isolated restore tests covered an older state tree with the latest witness retained and a state tree whose enrolled witness was unavailable. A coordinated rollback of both histories remains unsafe until independent retention is proven.
+
+Installed qualification continues in C01 and J03. See [verification](TESTING.md) and [write safety](WriteSafety.md).
+
 ## Identity, setup and lifecycle
 
-- [ ] **B04** — Unify installer and console configuration. Verify nonsecret export and import, safe edits, credential references, last-good recovery, reconnect notices and recovery instructions saved with each incident.
-- [ ] **B05** — Protect writes across providers. Persist claims before dispatch, fence old writers, reconcile uncertain outcomes and detect restored history.
 - [ ] **C01** — Build a self-contained Windows installer. Validate prerequisites, register the service and prove independent startup in either install order.
 - [ ] **C02** — Verify installed service startup before sign-in, controlled stop, reboot, fault and restart on both hosts. Exercise missing peer, internet loss and logout.
 - [ ] **C03** — Restore the intended standard-user bridge after login, crashes and user switching. Check lock, unlock, logout, wrong-session rejection and a harmless real desktop action without stealing focus.

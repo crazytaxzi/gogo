@@ -10,6 +10,13 @@ import { createApp } from './app.mjs'
 import { Incidents } from './incidents.mjs'
 import { tools as handlers } from './tools.mjs'
 
+const configReads = new Map([['/api/config','current'],['/api/config/export','export']])
+const configWrites = new Map([
+  ['/api/config','save'],['/api/config/restore','restore'],['/api/config/import','import'],
+  ['/api/config/preview','preview']
+])
+const legacyPaths = new Set(['/api/settings','/api/status','/api/action'])
+
 const assets = new Map([
   ['/', ['index.html','text/html']],
   ['/style.css',['style.css','text/css']],
@@ -26,7 +33,7 @@ const errors = new Map([
   ['INVALID_INPUT',400],['UNAUTHORIZED',401],['FORBIDDEN',403],['PROTECTED_TOOL',403],
   ['NOT_FOUND',404],['METHOD_NOT_ALLOWED',405],['BODY_TOO_LARGE',413],['JSON_REQUIRED',415],
   ...['OPERATION_CONFLICT','OPERATION_UNKNOWN','STALE_REVISION','STALE_DECISION',
-    'INVALID_DECISION','CONFLICT','DELETED','TOOL_DISABLED','TOOL_NOT_FOUND'].map(code=>[code,409])
+    'INVALID_DECISION','REVIEW_REQUIRED','NO_LAST_GOOD','CONFLICT','DELETED','TOOL_DISABLED','TOOL_NOT_FOUND'].map(code=>[code,409])
 ])
 
 function check(valid,code='INVALID_INPUT') {
@@ -108,12 +115,12 @@ function operator(machine,dispatch,incidents) {
 }
 
 export async function startConsole(options) {
-  check(options && typeof options==='object' && Reflect.ownKeys(options).length===2 &&
+  check(options && typeof options==='object' && Reflect.ownKeys(options).every(key=>['machine','stateDir','writeWitnessPath'].includes(key)) &&
     Object.hasOwn(options,'machine') && Object.hasOwn(options,'stateDir'),'INVALID_CONFIG')
-  const {machine,stateDir} = options
+  const {machine,stateDir,writeWitnessPath} = options
   const token = randomBytes(32).toString('base64url')
   const auth = Buffer.from('Bearer '+token)
-  const app = createApp({machine,stateDir,compact:false})
+  const app = createApp({machine,stateDir,compact:false,writeWitnessPath})
   let incidents, host
   const server = createServer({requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
     try {
@@ -126,12 +133,18 @@ export async function startConsole(options) {
         res.writeHead(200,{...headers,'Content-Type':type+'; charset=utf-8'})
         return res.end(content)
       }
-      check(req.url==='/api/settings' || req.url==='/api/status' || req.url==='/api/action','NOT_FOUND')
-      check(req.method==='POST','METHOD_NOT_ALLOWED')
-      check(single(req,'origin')==='http://'+host,'FORBIDDEN')
+      const reads = configReads.get(req.url)
+      const writes = configWrites.get(req.url)
+      const existing = legacyPaths.has(req.url)
+      check(reads || writes || existing,'NOT_FOUND')
+      const reading = req.method==='GET'
+      check(reading ? reads : req.method==='POST' && (writes || existing),'METHOD_NOT_ALLOWED')
+      if (!reading || req.headersDistinct.origin) check(single(req,'origin')==='http://'+host,'FORBIDDEN')
       const credentials = Buffer.from(single(req,'authorization'))
       check(credentials.length===auth.length && timingSafeEqual(credentials,auth),'UNAUTHORIZED')
+      if (reading) return json(res,200,app.settings.config[reads]())
       const data = await body(req)
+      if (writes) return json(res,200,app.settings.config[writes](data))
       if (req.url==='/api/status') {
         check(!Object.keys(data).length)
         json(res,200,{...await api.status(),settings:app.settings.current()})
@@ -171,11 +184,11 @@ export async function startConsole(options) {
 if (import.meta.main) {
   try {
     const {values,tokens} = parseArgs({tokens:true,options:{
-      machine:{type:'string'},state:{type:'string'},'parent-pipe':{type:'boolean'}
+      machine:{type:'string'},state:{type:'string'},'parent-pipe':{type:'boolean'},'write-witness':{type:'string'}
     }})
     const owned = values['parent-pipe']===true
-    check(tokens.length===(owned ? 3 : 2) && new Set(tokens.map(t=>t.name)).size===tokens.length,'INVALID_CONFIG')
-    const {url,close} = await startConsole({machine:values.machine,stateDir:values.state})
+    check(tokens.length===Object.keys(values).length,'INVALID_CONFIG')
+    const {url,close} = await startConsole({machine:values.machine,stateDir:values.state,writeWitnessPath:values['write-witness']})
     function stop() {
       if (owned) process.stdin.destroy()
       return close()

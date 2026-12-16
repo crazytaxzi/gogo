@@ -9,6 +9,7 @@ Twin binds each state directory to one installation ID. Use 1–64 ASCII letters
 | Entry point | Process boundary | Lifetime |
 | --- | --- | --- |
 | [MCP worker](../src/main.mjs) | A trusted client sends one JSON-RPC object per line on standard input. Standard output carries responses. | Owned by its parent. Close input when finished. |
+| [Setup entry](../src/main.mjs) | Setup uses the same versioned profile and document validator as the browser and Windows consoles. | Preview the generated startup and recovery documents, then commit the reviewed revision. |
 | [Health probe](../src/check.mjs) | Starts a short-lived worker and checks its responses. | Exits with a JSON report. It does not update the supervisor's view of the network. |
 | [Local console](../src/console.mjs) | Serves [the web UI](../src/ui/index.html) on loopback with a temporary session secret. | Stop the process to invalidate access. |
 | [Windows desktop](../desktop/ConsoleSession.cs) | WPF starts its own application-local Node process. | Closing the parent input pipe ends the child. This desktop does not depend on an installed service. |
@@ -29,21 +30,25 @@ The packaged worker can read the latest observation through a separate, per-inst
 1. [Framing](../src/main.mjs) bounds each input line to 8 MiB. [Protocol handling](../src/protocol.mjs) negotiates the profile and validates the MCP envelope.
 2. [Application dispatch](../src/app.mjs) checks the selected mode, target and arguments. Search returns catalog matches. Description supplies the handler schema. Read and run have different access checks.
 3. The [catalog](../src/catalog.mjs) maps a definition to an available handler. Editing a definition cannot inject new executable code. Disabled and conflicting definitions stay out of ordinary search.
-4. A mutation requires an operation ID and an explicit installation ID. [Operations](../src/operations.mjs) records a claim before invoking the handler. A matching completed request can replay its recorded outcome. Different input under the same ID is a conflict.
-5. A crash between an external effect and its receipt can leave an uncertain outcome. Inspect the receipt **and the actual target** before deciding how to proceed. A new ID could repeat the effect.
+4. A mutation requires an operation ID and an explicit installation ID. [Operations](../src/operations.mjs) records the request digest and claim. [Continuity](../src/continuity.mjs) checks the independent write witness and reserves the operation before dispatch. Stale writer generations cannot dispatch new effects.
+
+5. A matching completed request replays its verified outcome. Reuse of the same ID with different input is a conflict. Catalog and incident mutations store authenticated provider receipts transactionally with their changes. File operations reconcile from recorded intent, preconditions and verified filesystem evidence. An uncertain outcome blocks a retry until the receipt and actual target can support reconciliation.
 
 ## Durable state
 
-[Continuity](../src/continuity.mjs) checks the installation and stores at startup. Keep the directory private. State is tied to an installation ID. Keep each database together with any SQLite journal, WAL and shared-memory files.
+[Continuity](../src/continuity.mjs) checks the installation and its stores at startup. Keep the state directory private. When taking a consistent database snapshot, use SQLite-aware tooling or stop the owning processes and preserve each database with any required journal, WAL and shared-memory files.
 
-| Store | What it represents |
-| --- | --- |
-| `catalog.sqlite` | Tool definitions, revisions, conflict branches and full-text search |
-| `operations.sqlite` | Operation identity, request digest and recorded results |
-| `incidents.sqlite` | Observations, operator decisions and locally pending events |
-| `continuity.sqlite` | Installation identity, versioned preferences, peer enrollment and local evidence used to detect inconsistent stores |
+| Store | What it represents | SQLite journal |
+| --- | --- | --- |
+| catalog.sqlite | Tool definitions, revisions, conflicts, the rebuildable full-text index and authenticated write receipts | WAL |
+| operations.sqlite | Operation identity, request digests, claims and recorded outcomes | WAL |
+| incidents.sqlite | Observations, decisions, pinned recovery procedures, authenticated decision receipts and queued reports | WAL |
+| continuity.sqlite | Installation and store identity, current and previous configuration revisions, peer enrollment and the local write-witness binding | Rollback journal |
+| Independent write witness | Writer generation, effect reservations and authenticated outcomes. The file is outside the state directory and can be bound explicitly at setup. | Rollback journal |
 
-A missing store warrants investigation. Recreating it or restoring just one database can break consistency. A local witness cannot establish freshness if the entire machine image is rolled back. There is no qualified backup or disaster recovery procedure yet.
+The [configuration guide](Configuration.md) describes the local schema, generated documents, allowlisted export and write-witness binding. Recovery procedure snapshots belong to their incidents. Provider values belong in the provider or credential store. Signed software, offline trust, model metadata and rollback payloads have separate verification and activation workflows.
+
+Preserve the latest valid write witness independently when recovering an older state directory. Restoring both stores together from an old snapshot can hide intervening writes. If the latest witness is unavailable or rollback cannot be ruled out, keep effect operations offline pending independent reconciliation. Keep the original operation ID, receipts and actual target evidence available for review. Whole-machine disaster recovery remains unqualified.
 
 ## Peer and incident boundaries
 

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { once } from 'node:events'
+import { readFileSync, statSync } from 'node:fs'
 import { parseArgs } from 'node:util'
 import { createApp } from './app.mjs'
 import { connect } from 'node:net'
@@ -42,11 +43,46 @@ function observer() {
 
 function options() {
   const {values,tokens} = parseArgs({tokens:true, options:{
-    machine:{type:'string'}, state:{type:'string'}, compact:{type:'boolean'}
+    machine:{type:'string'}, state:{type:'string'}, compact:{type:'boolean'},
+    setup:{type:'boolean'}, config:{type:'string'}, recovery:{type:'string'}, preview:{type:'boolean'},
+    'review-recovery':{type:'boolean'}, 'write-witness':{type:'string'}
   }})
   if (tokens.length !== Object.keys(values).length)
     throw Object.assign(new Error('Duplicate argument'), {code:'INVALID_CONFIG'})
-  return {machine:values.machine, stateDir:values.state, compact:values.compact}
+  if ((!values.setup && (values.config!==undefined || values.recovery!==undefined || values.preview || values['review-recovery'])) ||
+      (values.setup && values.compact) ||
+      (!values.config && (values.recovery!==undefined || values.preview || values['review-recovery'])))
+    throw Object.assign(new Error('Invalid setup arguments'),{code:'INVALID_CONFIG'})
+  return values
+}
+
+function setupFile(file) {
+  const stat = statSync(file)
+  if (!stat.isFile() || stat.size>4096)
+    throw Object.assign(new Error('Invalid setup document'),{code:'INVALID_INPUT'})
+  const bytes = readFileSync(file)
+  if (bytes.length>4096)
+    throw Object.assign(new Error('Invalid setup document'),{code:'INVALID_INPUT'})
+  return new TextDecoder('utf8',{fatal:true}).decode(bytes)
+}
+
+function setup(config,options) {
+  const current = config.current()
+  if (options.config===undefined) return current
+  let values
+  try { values = JSON.parse(setupFile(options.config)) }
+  catch { throw Object.assign(new Error('Invalid startup document'),{code:'INVALID_INPUT'}) }
+  const input = {revision:current.revision,values,reviewRecovery:options['review-recovery']===true}
+  const candidate = config.preview(input)
+  if (options.preview) return candidate
+  if (options.recovery!==undefined) {
+    const supplied = setupFile(options.recovery).replace(/\r\n/g,'\n')
+    if (supplied!==candidate.documents['MCP-Recovery.md'])
+      throw Object.assign(new Error('Invalid recovery document'),{code:'INVALID_INPUT'})
+  } else if (candidate.documents['MCP-Recovery.md']!==current.documents['MCP-Recovery.md']) {
+    throw Object.assign(new Error('Setup requires the reviewed recovery document'),{code:'REVIEW_REQUIRED'})
+  }
+  return config.save(input)
 }
 
 // Leave room for a 1 MiB edit even with every byte escaped as a JSON code unit.
@@ -88,8 +124,15 @@ async function serve(app) {
 }
 
 try {
-  const app = createApp({...options(),desktopStatus:observer()})
-  try { await serve(app) } finally { app.close() }
+  const values = options()
+  const app = createApp({machine:values.machine,stateDir:values.state,compact:values.compact,desktopStatus:observer(),
+    writeWitnessPath:values['write-witness']})
+  try {
+    if (values.setup) {
+      const result = setup(app.settings.config,values)
+      if (!process.stdout.write(JSON.stringify(result)+'\n')) await once(process.stdout,'drain')
+    } else await serve(app)
+  } finally { app.close() }
 } catch (error) {
   console.error(/^[A-Z][A-Z_0-9]*$/.test(error.code) ? error.code : 'SERVICE_ERROR')
   process.exitCode = 1

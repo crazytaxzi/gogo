@@ -90,10 +90,15 @@ test('web settings preview, cancel, save, stale reload and restore use saved pla
   const get = id => nodes.get(id)
   const values = { version: 1, localName: '北の端末', peerName: 'Estación', peerId: '', serverTitle: '接続 MCP',
     localSide: 'right', searchLimit: 3, compact: false }
-  let settings = { revision: 3, values, previous: null }
+  Object.assign(values, { version: 2, endpoint: '', providerRefs: { tunnel: '', oauth: '' },
+    recovery: { steps: ['inspect-status'] } })
+  const notices = ['Restart the MCP connection to use the new defaults.']
+  const documents = { 'MCP-Startup.json': '{}', 'MCP-Recovery.md': '# Recovery' }
+  let settings = { revision: 3, values, previous: null, notices, documents }
   const distinct = { ...values, localName: 'Unsubmitted', localSide: 'left' }
   const heart = { evidence: { service: true, internet: false, peer: null }, observedAt: '2025-01-02T03:04:05Z',
-    incidentId: 'case1', held: true, state: 'OPERATOR_HOLD', revision: 7 }
+    incidentId: 'case1', held: true, state: 'OPERATOR_HOLD', revision: 7,
+    recoveryProcedure: { markdown: '# Pinned procedure', digest: 'c'.repeat(64) } }
   const response = (data, ok = true) => ({ ok, json: async () => structuredClone(data) })
   const saves = []
   const document = {
@@ -108,11 +113,14 @@ test('web settings preview, cancel, save, stale reload and restore use saved pla
         machine: 'Node_71', activity: [{action:'Disabled',detail:'file.hash',at:heart.observedAt}],
         heart, tools: [], memory: {availableBytes:1,totalBytes:2}, updatedAt:heart.observedAt, uptimeSeconds:22, settings
       })
-      assert.equal(path, '/api/settings')
+      if (path === '/api/config' && !body) return response(settings)
       const input = JSON.parse(body)
-      saves.push(input)
       if (input.revision !== settings.revision) return response({ error: 'STALE_REVISION' }, false)
-      settings = { revision: settings.revision + 1, values: input.values, previous: settings.values }
+      if (path === '/api/config/preview') return response({ ...settings, values: input.values })
+      assert.ok(['/api/config', '/api/config/restore'].includes(path), path)
+      saves.push(input)
+      settings = { ...settings, revision: settings.revision + 1,
+        values: input.values ?? settings.previous, previous: settings.values }
       return response(settings)
     }
   }
@@ -125,6 +133,17 @@ test('web settings preview, cancel, save, stale reload and restore use saved pla
   assert.match(get('rightAge').textContent, /^Snapshot /)
   assert.match(get('warning').textContent, /北の端末/)
   assert.equal(get('hold').textContent, 'Release hold')
+  get('expand').onclick()
+  assert.equal(get('incidentProcedure').hidden, false)
+  assert.equal(get('incidentProcedureText').textContent, heart.recoveryProcedure.markdown)
+  assert.equal(get('incidentProcedureDigest').textContent, heart.recoveryProcedure.digest)
+  get('incidentProcedure').open = true
+  heart.incidentId = 'case2'
+  delete heart.recoveryProcedure
+  await get('refresh').onclick()
+  assert.equal(get('incidentProcedure').open, false)
+  assert.equal(get('incidentProcedure').hidden, true)
+  assert.equal(get('incidentProcedureText').textContent, '')
   assert.equal(get('log').children[0].children[1].className, 'right')
 
   get('settingsNav').onclick()
@@ -150,11 +169,15 @@ test('web settings preview, cancel, save, stale reload and restore use saved pla
   assert.equal(get('localName').value, distinct.localName)
   get('localName').value = 'Café du Nord'
   await submit()
+  assert.equal(get('configReview').hidden, false)
+  assert.equal(saves.length, 0)
+  await get('applyConfig').onclick()
   assert.equal(get('leftName').textContent, 'Café du Nord')
   assert.match(get('settingsMessage').textContent, /Restart the MCP connection/)
-  get('restoreSettings').onclick()
-  assert.equal(get('localName').value, distinct.localName)
+  await get('restoreSettings').onclick()
+  assert.match(get('reviewChanges').textContent, new RegExp(distinct.localName))
+  assert.equal(get('configReview').hidden, false)
   assert.equal(get('leftName').textContent, 'Café du Nord')
-  await submit()
+  await get('applyConfig').onclick()
   assert.equal(get('leftName').textContent, distinct.localName)
 })

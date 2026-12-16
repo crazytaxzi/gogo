@@ -46,10 +46,10 @@ function checkPath(name,allowMissing) {
 
 function tool(id,title,description,properties,required,action,readOnly=true) {
   const inputSchema={type:'object',properties,required,additionalProperties:false}
-  return {id,title,description,handler:id,inputSchema,readOnly,async invoke(args) {
+  return {id,title,description,handler:id,inputSchema,readOnly,async invoke(args,context) {
     try {
       validate(args,inputSchema,id==='file.discard' || id==='file.recover')
-      return action(args)
+      return id==='file.stage'?action(args,context?.nonce):action(args)
     } catch (err) {
       fail(/^[A-Z][A-Z0-9_]*$/.test(err?.code) ? err.code : 'IO_ERROR')
     }
@@ -171,14 +171,14 @@ function save(name,data) {
 }
 const binding=(path,oldHash,newHash,nonce)=>digest(JSON.stringify([path,oldHash,newHash,nonce]))
 const location=(path,nonce)=>join(dirname(path),'.twin-'+nonce)
-function stage({path,content,expectedSha256}) {
+function stage({path,content,expectedSha256},nonce=random()) {
   const candidate=Buffer.from(content)
   if (candidate.length>maxEdit) fail('FILE_TOO_LARGE')
   const {data}=snapshot(path,expectedSha256)
   const sha256=digest(candidate)
   if (sha256===expectedSha256) fail('NO_CHANGE')
   const summary=diff(decode(data),content)
-  const nonce=random(), folder=location(path,nonce)
+  const folder=location(path,nonce)
   const stageId=nonce+expectedSha256+binding(path,expectedSha256,sha256,nonce)
   fs.mkdirSync(folder,{mode:0o700})
   try {
@@ -321,6 +321,51 @@ function discard(args) {
   fs.unlinkSync(old)
   fs.rmdirSync(folder)
   return {discarded:true}
+}
+
+// Capture only evidence needed to distinguish the intended transition from a
+// preexisting final state. No action is retried by these observers.
+export function filePrecondition(id,args) {
+  if (!['file.apply','file.rollback','file.recover','file.discard'].includes(id)) return null
+  try {
+    checkPath(args.path,id==='file.recover' || id==='file.discard')
+    const stage=verifiedStage(args)
+    if (id==='file.discard') return {present:true}
+    if (id==='file.recover') return {missing:!fs.lstatSync(args.path,{throwIfNoEntry:false}) &&
+      stage.entries.some(n=>/^held-[a-f0-9]{32}$/.test(n))}
+    const {stat}=snapshot(args.path,args.expectedSha256)
+    return {held:heldName(stage.folder,stat,args.expectedSha256)}
+  } catch { return null }
+}
+
+export function filePostcondition({handler:id,request:{args},nonce,precondition}) {
+  checkPath(args.path,id==='file.recover' || id==='file.discard')
+  if (id==='file.stage') {
+    const {path,content,expectedSha256}=args, sha256=digest(Buffer.from(content))
+    const stageId=nonce+expectedSha256+binding(path,expectedSha256,sha256,nonce)
+    const stage=verifiedStage({path,stageId})
+    if (stage.candidate!==sha256) fail('OPERATION_UNKNOWN')
+    return {stageId,expectedSha256,sha256,diff:diff(decode(stage.data),content)}
+  }
+  if (id==='file.discard') {
+    if (precondition?.present && !fs.lstatSync(location(args.path,args.stageId.slice(0,32)),{throwIfNoEntry:false}))
+      return {discarded:true}
+    fail('OPERATION_UNKNOWN')
+  }
+  const stage=verifiedStage(args)
+  if (id==='file.recover' && precondition?.missing) {
+    snapshot(args.path,stage.original)
+    return {recovered:true,sha256:stage.original,stageReviewRequired:true}
+  }
+  if (['file.apply','file.rollback'].includes(id) && stage.entries.includes(precondition?.held)) {
+    const undo=id==='file.rollback', prior=undo?stage.candidate:stage.original
+    const next=undo?stage.original:stage.candidate
+    if (args.expectedSha256!==prior || (!undo && args.sha256!==next)) fail('OPERATION_UNKNOWN')
+    snapshot(join(stage.folder,precondition.held),prior)
+    snapshot(args.path,next)
+    return {sha256:next,rolledBack:undo}
+  }
+  fail('OPERATION_UNKNOWN')
 }
 
 export const tools=[

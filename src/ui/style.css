@@ -216,12 +216,23 @@ code {color:#99c7da;font-size:.85rem;margin-left:.8rem}
 #settings {max-width:54rem}
 #settings fieldset {display:grid;grid-template-columns:minmax(11rem,1fr) minmax(0,1fr);gap:.75rem;border:1px solid var(--edge);margin:1rem 0;padding:1rem}
 #settings fieldset p {grid-column:1/-1;margin:0 0 .5rem}
-#settings input:not([type="checkbox"]),#settings select {width:100%;min-width:0}
+#settings input:not([type="checkbox"]),#settings select,#settings textarea {width:100%;min-width:0}
+#settings fieldset {min-inline-size:0}
+#settings textarea {background:#080f1a;color:inherit;border:1px solid var(--edge);padding:.5rem;font:inherit;resize:vertical}
+#settings textarea:focus-visible {outline:2px solid var(--mint);outline-offset:2px}
+#settings pre,#incidentProcedure pre {white-space:pre-wrap;overflow-wrap:anywhere}
+#configTransfer,#configReview,#configDocuments {margin-block:1.5rem}
+#configTransfer input[type="file"] {display:block;margin-block:.5rem}
+#configReview {border-inline-start:2px solid var(--mint);padding-inline-start:1rem}
+#settings h3:focus {outline-offset:3px}
+@media(forced-colors:active) {
+  #settings textarea:focus-visible {outline:3px dashed Highlight}
+}
 #settings input[type="checkbox"] {justify-self:start;accent-color:var(--mint)}
 #settings label {align-self:center}
 .settings-actions {display:flex;flex-wrap:wrap;gap:.6rem}
-#saveSettings:enabled {border-color:var(--mint);background:#1d544d;font-weight:700}
-#saveSettings:enabled:hover {background:#28665d}
+#saveSettings:enabled,#applyConfig:enabled {border-color:var(--mint);background:#1d544d;font-weight:700}
+#saveSettings:enabled:hover,#applyConfig:enabled:hover {background:#28665d}
 #settingsPreview {border-inline-start:2px solid var(--mint);padding-inline-start:1rem;overflow-wrap:anywhere}
 #brandTitle,#localLabel,.pc h2,th.left,th.right {overflow-wrap:anywhere}
 @media (max-width:600px) {

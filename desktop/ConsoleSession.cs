@@ -15,17 +15,25 @@ namespace Sentionce;
 internal record Tool(string Id, string Title, string Description, bool Enabled, string Revision, bool Conflict);
 internal record Entry(string At, string Action, string Detail);
 internal record Evidence(bool? Service, bool? Internet, bool? Peer);
+internal record PinnedRecovery(string Markdown, string Digest);
 internal record Heart(string Machine, string State, string? IncidentId, long Revision, bool Held,
-    bool Requested, string? ObservedAt, Evidence Evidence);
+    bool Requested, string? ObservedAt, Evidence Evidence, PinnedRecovery? RecoveryProcedure);
 internal record Memory(long TotalBytes, long AvailableBytes);
+internal record ProviderReferences(string Tunnel, string Oauth);
+internal record RecoveryProcedure(string[] Steps);
 internal record Profile(int Version, string LocalName, string PeerName, string PeerId, string ServerTitle,
-    string LocalSide, bool Compact, int SearchLimit);
-internal record Preferences(long Revision, Profile Values, Profile? Previous);
-internal record SaveProfile(long Revision, Profile Values);
+    string LocalSide, bool Compact, int SearchLimit, string Endpoint,
+    ProviderReferences ProviderRefs, RecoveryProcedure Recovery);
+internal record Preferences(long Revision, Profile Values, Profile? Previous, string[] Notices,
+    System.Collections.Generic.Dictionary<string, string> Documents);
+internal record SaveProfile(long Revision, Profile Values, bool ReviewRecovery = false);
+internal record ImportProfile(long Revision, JsonElement Document, bool ReviewRecovery = false);
+internal record PreviewProfile(object Payload, Action<Preferences> Display);
+internal record ExportProfile(Action<JsonElement> Write);
 internal record Status(string Machine, string UpdatedAt, Heart Heart, Tool[] Tools, Entry[] Activity,
     Memory Memory, double UptimeSeconds, Preferences Settings);
 
-internal sealed class ConsoleSession(string machine, string state) : IDisposable
+internal sealed class ConsoleSession(string machine, string state, string? writeWitness = null) : IDisposable
 {
     private Process? child;
     private readonly HttpClient client = new(new HttpClientHandler {
@@ -58,6 +66,11 @@ internal sealed class ConsoleSession(string machine, string state) : IDisposable
     internal async Task Connect()
     {
         var start = StartInfo("src/console.mjs", "--machine", machine, "--state", state, "--parent-pipe");
+        if (writeWitness != null)
+        {
+            start.ArgumentList.Add("--write-witness");
+            start.ArgumentList.Add(writeWitness);
+        }
         start.RedirectStandardInput = true;
         child = Process.Start(start)
             ?? throw new IOException();
@@ -79,19 +92,38 @@ internal sealed class ConsoleSession(string machine, string state) : IDisposable
         var status = await response.Content.ReadFromJsonAsync<Status>();
         if (status == null || status.Machine != machine || status.Heart.Machine != machine)
             throw new InvalidDataException();
-        return status;
+        using var config = await client.GetAsync("api/config");
+        config.EnsureSuccessStatusCode();
+        return status with {
+            Settings = await config.Content.ReadFromJsonAsync<Preferences>() ?? throw new InvalidDataException()
+        };
     }
 
-    internal async Task<string?> Save(SaveProfile profile)
+    internal async Task<string?> Configure(string route, object payload, Action<Preferences>? display = null)
     {
         if (child is not {HasExited: false}) throw new IOException();
-        using var response = await client.PostAsJsonAsync("api/settings", profile);
-        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
-            return "Settings changed elsewhere. Refresh to load the latest version before saving.";
-        if (response.StatusCode == System.Net.HttpStatusCode.BadRequest)
-            return "Check names and peer ID. Use distinct names and keep each ID with its own machine.";
-        response.EnsureSuccessStatusCode();
+        using var response = await client.PostAsJsonAsync(route, payload);
+        if (!response.IsSuccessStatusCode)
+        {
+            var result = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return result.GetProperty("error").GetString() switch {
+                "STALE_REVISION" => "Settings changed elsewhere. Cancel edits to load the latest saved values.",
+                "REVIEW_REQUIRED" => "Review the proposed recovery procedure and confirm your review before saving.",
+                "INVALID_INPUT" => "Check names, peer ID, endpoint, references, recovery steps and portable file format.",
+                "NO_LAST_GOOD" => "There is no previous configuration to load.",
+                "BODY_TOO_LARGE" => "The configuration exceeds the maximum request size.",
+                _ => throw new IOException()
+            };
+        }
+        if (display != null)
+            display(await response.Content.ReadFromJsonAsync<Preferences>() ?? throw new InvalidDataException());
         return null;
+    }
+
+    internal async Task<JsonElement> Export()
+    {
+        if (child is not {HasExited: false}) throw new IOException();
+        return await client.GetFromJsonAsync<JsonElement>("api/config/export");
     }
 
     internal async Task<bool> Apply(object payload)
