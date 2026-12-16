@@ -19,7 +19,11 @@ if(!(Split-Path -Leaf $exePath).Equals('Sentionce.Service.exe') -or
     !$exePath.StartsWith((Join-Path $root 'refuse\'),[StringComparison]::OrdinalIgnoreCase)){
     throw 'Expected the local engineering service binary.'
 }
+. "$PSScriptRoot\VerificationPayload.ps1"
+$payload=Get-VerificationPayload $exePath
+$payload.files|ConvertTo-Json -Depth 3|Set-Content -LiteralPath (Join-Path $run 'payload.json') -Encoding UTF8
 $receipt=[ordered]@{session=$session;administrator=$admin;system=$me.IsSystem;interactive=[Environment]::UserInteractive;
+    payload=$payload.sha256;managed=$payload.files['Sentionce.Service.dll'];
     started=[DateTime]::UtcNow.ToString('o');binary=(Get-FileHash -LiteralPath $exePath).Hash;step='start';ok=$false}
 function Save-Receipt {
     $receipt | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $run 'session.json') -Encoding UTF8
@@ -41,6 +45,7 @@ try {
     $runtime=Join-Path (Split-Path -Parent $exePath) 'runtime\node.exe'
     & $runtime "$PSScriptRoot\Verify-Replay.mjs" $exePath *> (Join-Path $run 'replay.log')
     if($LASTEXITCODE -ne 0){throw 'Replay check failed'}
+    if((Get-VerificationPayload $exePath).sha256 -cne $payload.sha256){throw 'Test payload changed'}
     $receipt.step='complete'
     $receipt.ok=$true
 } catch {

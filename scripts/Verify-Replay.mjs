@@ -8,7 +8,7 @@ import { connect } from 'node:net'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { setTimeout as delay } from 'node:timers/promises'
-import { fileURLToPath } from 'node:url'
+import { pathToFileURL, fileURLToPath } from 'node:url'
 
 assert.equal(process.platform,'win32')
 assert.ok(process.argv.length===3 || (process.argv.length===4 && process.argv[3]==='--stdio'))
@@ -20,7 +20,14 @@ const work = mkdtempSync(join(parent,'wired-'))
 const state = join(work,'state space')
 mkdirSync(state)
 const target = join(work,'café-測試.txt')
-const machine='GamePC'
+const machine='Atlas-7'
+// A saved peer preference alone cannot make a physical target eligible for public calls.
+const { createApp } = await import(pathToFileURL(join(dirname(exe),'src','app.mjs')))
+const seed = createApp({machine,stateDir:state})
+try {
+  const {revision,values} = seed.settings.current()
+  seed.settings.save({revision,values:{...values,peerId:'Borealis_2'}})
+} finally { seed.close() }
 const name='SentionceQA_'+randomUUID().replaceAll('-','')
 const address='\\\\.\\pipe\\'+name
 const content='controlled change ☕'
@@ -59,13 +66,18 @@ async function cycle(compact,fn) {
     const writer=socket??child.stdin
     let n=0
     function send(data){ writer.write(JSON.stringify({jsonrpc:'2.0',...data})+'\n') }
-    async function rpc(method,params={}) {
+    async function exchange(method,params={}) {
       const id=++n
       send({method,params,id})
       const raw=await bounded(messages.next(),6500,method)
       assert.equal(raw.done,false,'unexpected EOF during '+method)
       const reply=JSON.parse(raw.value)
+      assert.equal(reply.jsonrpc,'2.0')
       assert.equal(reply.id,id)
+      return reply
+    }
+    async function rpc(method,params={}) {
+      const reply=await exchange(method,params)
       assert.equal(reply.error,undefined)
       return reply.result
     }
@@ -84,7 +96,9 @@ async function cycle(compact,fn) {
       if(response.isError) throw Error(response.structuredContent.code)
       return response.structuredContent
     }
-    await fn(invoke,(...values)=>send({method:'tools/call',params:call(...values),id:++n}))
+    const sendCall=(...values)=>send({method:'tools/call',params:call(...values),id:++n})
+    const callReply=(...values)=>exchange('tools/call',call(...values))
+    await fn(invoke,sendCall,callReply)
     child.stdin.end()
     const [code]=await bounded(exit,9000,'shutdown with attached stream')
     assert.equal(code,0)
@@ -98,11 +112,20 @@ async function cycle(compact,fn) {
 }
 
 let stage, apply
-await cycle(false,async (invoke,send)=>{
+await cycle(false,async (invoke,send,callReply)=>{
   const {sha256:expectedSha256}=await invoke('read','file.hash',{path:target})
   const request={path:target,content,expectedSha256}
   await assert.rejects(invoke('read','file.stage',request),/READ_ONLY_REQUIRED/)
-  await assert.rejects(invoke('run','file.stage',request,'wrong','StreamingPC'),/TARGET_MISMATCH/)
+  const rejected=await callReply('run','file.stage',request,'wrong-rpc','Borealis_2')
+  assert.equal(rejected.error?.code,-32602)
+  assert.equal(Object.hasOwn(rejected,'result'),false)
+  const app=createApp({machine,stateDir:state})
+  try {
+    await assert.rejects(app.dispatch('capabilities.run',{
+      ref:'host.file.stage',args:request,operationId:'wrong-dispatch',target:'Borealis_2'
+    }),{code:'TARGET_MISMATCH'})
+  } finally { app.close() }
+  assert.equal(readFileSync(target,'utf8'),original)
   assert.equal(readdirSync(work).filter(n=>n.startsWith('.twin-')).length,0)
   stage=await invoke('run','file.stage',request,'stage')
   assert.equal(readFileSync(target,'utf8'),original)

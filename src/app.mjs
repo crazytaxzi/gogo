@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { Catalog } from './catalog.mjs'
 import { Incidents } from './incidents.mjs'
 import { Operations, resolveTarget } from './operations.mjs'
+import { validId, validPeer } from './settings.mjs'
 import { createProtocol } from './protocol.mjs'
 import { tools } from './tools.mjs'
 
@@ -54,13 +55,25 @@ function validate(value,spec) {
   }
 }
 
-function management(verifiedStatus,incidents) {
+// Availability is a local observation, never an authorization decision or a peer claim.
+async function desktopObservation(readStatus) {
+  if (!readStatus) return {status:'unconfigured'}
+  try {
+    const {status,ageMs}=await readStatus()
+    if (status==='ready' && Number.isSafeInteger(ageMs) && ageMs>=0 && ageMs<3000)
+      return {status,ageMs}
+    if (['waiting','unavailable','stopped'].includes(status)) return {status}
+  } catch { /* A missing observer must not fail the remaining health report. */ }
+  return {status:'unknown'}
+}
+
+function management(verifiedStatus,incidents,desktopStatus) {
   const entries = new Map()
   function add(id,title,description,readOnly,inputSchema,invoke) {
     entries.set(id,{id,title,description,handler:id,readOnly,inputSchema,invoke})
   }
   add('mcp.heart','Service health','Read the latest local supervisor observation and incident.',true,
-    shape({}),()=>incidents.current())
+    shape({}),async()=>({desktop:await desktopObservation(desktopStatus),...incidents.current()}))
   add('incident.decide','Record incident decision','Respond to a current incident revision.',false,
     shape({incidentId:string,revision:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER},
       decision:{type:'string',enum:['hold','help','release']}}),args=>{
@@ -122,7 +135,8 @@ function modeFor(compact,name,params) {
   const fields = {ref:string}
   if (compact) fields.mode = {type:'string',enum:['describe','read','run']}
   if (mode!=='describe') fields.args = {type:'object'}
-  if (mode==='run') Object.assign(fields,{operationId,target:{type:'string',enum:['GamePC','StreamingPC']}})
+  if (mode==='run') Object.assign(fields,{operationId,target:{type:'string'}})
+  if (mode==='run') check(validId(params.target))
   validate(params,shape(fields,mode==='run'?['ref','target','operationId']:['ref']))
   return mode
 }
@@ -156,18 +170,21 @@ function verifyCatalog(packet,handlers,internal) {
 
 export function createApp(options) {
   check(record(options) && Reflect.ownKeys(options).every(key=>
-    ['machine','stateDir','compact'].includes(key)),'INVALID_CONFIG')
-  const {machine,stateDir,compact=false} = options
-  check(['GamePC','StreamingPC'].includes(machine) && typeof compact==='boolean' &&
+    ['machine','stateDir','compact','desktopStatus','peerMachine'].includes(key)),'INVALID_CONFIG')
+  check(options.desktopStatus===undefined || typeof options.desktopStatus==='function','INVALID_CONFIG')
+  const {machine,stateDir} = options
+  check(validId(machine) && (options.compact===undefined || typeof options.compact==='boolean') &&
+    (options.peerMachine===undefined || validPeer(machine,options.peerMachine)) &&
     typeof stateDir==='string' && isAbsolute(stateDir) && !stateDir.includes('\0'),'INVALID_CONFIG')
   const stores = []
-  let peer
+  let peer,candidate
   function close() {
+    candidate?.close()
     peer?.close()
     while (stores.length) stores.pop().close()
   }
   try {
-    const {incidents,operations,internal,handlers,catalog,assertPresent,protectedPath,witness} =
+    const {incidents,operations,internal,handlers,catalog,assertPresent,protectedPath,witness,settings} =
       openState(stateDir,machine,(path,claims)=>{
         const incidents = new Incidents(path('incidents'),machine)
         stores.push(incidents)
@@ -177,7 +194,7 @@ export function createApp(options) {
           const receipt = operations.status(operationId)
           check(receipt?.digest===claims.digest(operationId),'OPERATION_UNKNOWN')
           return receipt
-        },incidents)
+        },incidents,options.desktopStatus)
         const handlers = new Map([...io,...internal])
         const catalog = new Catalog(path('catalog'),machine,[...handlers.keys()])
         stores.push(catalog)
@@ -192,6 +209,13 @@ export function createApp(options) {
       })
 
     stores.push(witness)
+    const {serverTitle,searchLimit,compact:preferredCompact} = settings.current().values
+    const compact = options.compact ?? preferredCompact
+    const optionsPeer=options.peerMachine
+    function getPeerId() {
+      const status=peer?.status()
+      return status?.connected ? status.machine : ''
+    }
 
     async function replay(request) {
       // A simultaneous winner may still be between its two durable commits.
@@ -210,25 +234,48 @@ export function createApp(options) {
       check(false,'OPERATION_UNKNOWN')
     }
 
+    let enrollment
+    function trustedEnrollment() {
+      check(stores.length,'CLOSED')
+      if (!enrollment) {
+        const {openEnrollment}=createRequire(import.meta.url)('./enrollment.mjs')
+        enrollment=openEnrollment(stateDir,machine,assertPresent)
+        stores.push(enrollment)
+      }
+      return enrollment
+    }
     function attachPeer(options) {
       check(stores.length,'CLOSED')
       assertPresent()
       check(record(options) && Reflect.ownKeys(options).every(key=>
-        ['input','output','intervalMs'].includes(key)),'INVALID_CONFIG')
+        ['input','output','intervalMs','credential'].includes(key)),'INVALID_CONFIG')
       const {input,output,intervalMs} = options
       // Stdio alone needs no peer transport. Load it only for a supplied stream pair.
       const {startLink} = createRequire(import.meta.url)('./link.mjs')
-      peer?.close()
-      peer = startLink({machine,input,output,intervalMs,
-        health:()=>({machine,state:incidents.current().state}),
-        snapshot:()=>catalog.exportChanges(),
-        merge:packet=>{
-          assertPresent()
-          verifyCatalog(packet,handlers,internal)
-          return catalog.merge(packet)
-        }
-      })
-      return peer
+      const {securePeer}=createRequire(import.meta.url)('./enrollment.mjs')
+      const preference=settings.current().values.peerId
+      check(!preference || !optionsPeer || preference===optionsPeer,'PEER_MISMATCH')
+      candidate?.close()
+      const pending = securePeer({input,output,credential:options.credential,enrollment:trustedEnrollment(),
+        expected:optionsPeer || preference,begin:(stream,target,guard,commit,onClose)=>{
+        guard()
+        check(candidate===pending,'STALE_ENROLLMENT')
+        const active=startLink({
+          machine,peer:target,input:stream,output:stream,intervalMs,onClose,
+          health:()=>{ guard(); return {machine,state:incidents.current().state} },
+          snapshot:()=>{ guard(); return catalog.exportChanges() },
+          merge:packet=>commit(()=>{
+            verifyCatalog(packet,handlers,internal)
+            return catalog.merge(packet)
+          })
+        })
+        peer?.close()
+        peer=pending
+        candidate=undefined
+        return active
+      }})
+      candidate=pending
+      return pending
     }
 
     function implementation(row) {
@@ -246,10 +293,10 @@ export function createApp(options) {
       assertPresent()
       if (name==='capabilities.search') {
         validate(params,shape({query:{...string,maxLength:1024,pattern:'\\S'},limit},['query']))
-        return {machine,matches:catalog.search(params.query,params.limit??3).map(match)}
+        return {machine,matches:catalog.search(params.query,params.limit??searchLimit).map(match)}
       }
       const mode = modeFor(compact,name,params)
-      const {target,id} = resolveTarget(machine,params.ref)
+      const {target,id} = resolveTarget(machine,params.ref,getPeerId())
       if (mode==='run') check(target===params.target,'TARGET_MISMATCH')
       if (target!==machine) {
         const status = peer?.status()
@@ -294,7 +341,12 @@ export function createApp(options) {
       check(!outcome.declined,outcome.declined)
       return outcome.value
     }
-    return {dispatch,attachPeer,handle:createProtocol({machine,compact,dispatch}),close}
+    return {
+      dispatch,attachPeer,settings,close,
+      register:local=>trustedEnrollment().register(local),
+      enroll:(local,remote,previous)=>trustedEnrollment().enroll(local,remote,previous),
+      handle:createProtocol({machine,compact,dispatch,title:serverTitle,searchLimit,getPeerId})
+    }
   } catch (error) {
     close()
     throw error

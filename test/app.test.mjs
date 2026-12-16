@@ -17,7 +17,7 @@ function fixture(t) {
     for (const app of apps) app.close()
     rmSync(stateDir, { recursive: true, force: true })
   })
-  function open(machine = 'GamePC', compact = false) {
+  function open(machine = 'Atlas-7', compact = false) {
     const app = createApp({machine, stateDir, compact})
     apps.push(app)
     return app.dispatch
@@ -27,14 +27,43 @@ function fixture(t) {
 }
 
 const read = (dispatch, id, args = {}) => dispatch('capabilities.read', {ref:'host.'+id, args})
-const run = (dispatch, id, args, operationId, target='GamePC') =>
+const run = (dispatch, id, args, operationId, target='Atlas-7') =>
   dispatch('capabilities.run', {ref:'host.'+id, args, operationId, target})
 const describe = (dispatch,id) => dispatch('capabilities.describe',{ref:'host.'+id})
 const definition = {id:'custom.info', handler:'system.info', title:'Inspect', description:'Inspect local system'}
 
+for (const compact of [false,true]) test('desktop availability stays local and fresh, compact='+compact, async t => {
+  const {stateDir}=fixture(t)
+  let sample={status:'ready',ageMs:62,session:99,user:'private'}
+  const app=createApp({machine:'Atlas-7',stateDir,compact,desktopStatus:async()=>{
+    if(sample instanceof Error) throw sample
+    return sample
+  }})
+  try {
+    const call=ref=>app.dispatch(compact?'capabilities.define':'capabilities.read',
+      {ref,...compact && {mode:'read'}})
+    const status=async()=>(await call('host.mcp.heart')).desktop
+    assert.deepEqual(await status(),{status:'ready',ageMs:62})
+    for (const bad of [{status:'ready',ageMs:3000},{status:'ready',ageMs:-2},
+      {status:'ready'},null,{status:'other'},new Error('offline')]) {
+      sample=bad
+      assert.deepEqual(await status(),{status:'unknown'})
+    }
+    sample={status:'waiting',session:9}
+    assert.deepEqual(await status(),{status:'waiting'})
+    assert.equal((await call('host.system.info')).machine,'Atlas-7')
+    await assert.rejects(call('remote.mcp.heart'),{code:'PEER_UNAVAILABLE'})
+  } finally {app.close()}
+})
+
+test('local worker without a session channel makes no readiness claim',async t=>{
+  const {open}=fixture(t)
+  assert.deepEqual((await read(open(),'mcp.heart')).desktop,{status:'unconfigured'})
+})
+
 for (const compact of [false,true]) test('real stdio session, compact='+compact, t => {
   const {stateDir} = fixture(t)
-  const machine = compact ? 'StreamingPC' : 'GamePC'
+  const machine = compact ? 'Borealis_2' : 'Atlas-7'
   const request = (id,method,params={}) => ({id,jsonrpc:'2.0',method,params})
   const input = [
     request(1, 'initialize', {protocolVersion:'2025-11-25',clientInfo:{name:'integration',version:'1'},capabilities:{}}),
@@ -63,11 +92,11 @@ for (const compact of [false,true]) test('real stdio session, compact='+compact,
 test('reject redirection, missing authority, private handler aliases and unknown fields', async t => {
   const {open} = fixture(t)
   const call = open()
-  assert.throws(()=>open('StreamingPC'), {code:'MACHINE_MISMATCH'})
+  assert.throws(()=>open('Borealis_2'), {code:'MACHINE_MISMATCH'})
   await assert.rejects(call('capabilities.read',{ref:'remote.system.info'}), {code:'PEER_UNAVAILABLE'})
   await assert.rejects(read(call,'catalog.create',definition),{code:'READ_ONLY_REQUIRED'})
   await assert.rejects(run(call,'system.info',{},'read'),{code:'WRITE_REQUIRED'})
-  await assert.rejects(run(call,'catalog.create',definition,'id','StreamingPC'),{code:'TARGET_MISMATCH'})
+  await assert.rejects(run(call,'catalog.create',definition,'id','Borealis_2'),{code:'TARGET_MISMATCH'})
   await assert.rejects(run(call,'catalog.create',definition,undefined),{code:'INVALID_INPUT'})
   await assert.rejects(run(call,'catalog.create',{...definition,extra:1},'bad'),{code:'INVALID_INPUT'})
   await assert.rejects(run(call,'catalog.create',{...definition,handler:'catalog.delete'},'alias'))
@@ -113,7 +142,13 @@ test('staging replay does not repeat the effect or disclose private receipt data
   const expectedSha256 = (await read(call,'file.hash',{path})).sha256
   const args = {path,content:'private-content',expectedSha256}
   const staged = await run(call,'file.stage',args,'stage')
+  const editor = createApp({machine:'Atlas-7',stateDir})
+  try {
+    const {revision,values}=editor.settings.current()
+    editor.settings.save({revision,values:{...values,localName:'作業室',peerName:'Atlas-8',localSide:'right'}})
+  } finally {editor.close()}
   call = restart()
+  await assert.rejects(run(call,'file.stage',args,'stage','作業室'),{code:'INVALID_INPUT'})
   const replay = await run(call,'file.stage',args,'stage')
   assert.equal(replay.stageId,staged.stageId)
   assert.equal(replay.previewRetained,false)
@@ -135,7 +170,7 @@ test('incident decision requires an active incident and a current revision',asyn
   const call = open()
   const decide = {incidentId:'not-an-incident',revision:1,decision:'hold'}
   await assert.rejects(run(call,'incident.decide',decide,'bad-hold'))
-  const incidents = new Incidents(join(stateDir,'incidents.sqlite'),'GamePC')
+  const incidents = new Incidents(join(stateDir,'incidents.sqlite'),'Atlas-7')
   try {
     const {incidentId,revision} = incidents.observe({service:true,internet:false,peer:true})
     const args = {incidentId,revision,decision:'hold'}
@@ -148,33 +183,33 @@ test('incident decision requires an active incident and a current revision',asyn
 
 test('compact writes must name the owner, and explicit replay preserves refusals',async t=>{
   const {open,stateDir} = fixture(t)
-  const call = open('StreamingPC',true)
+  const call = open('Borealis_2',true)
   const define = args => call('capabilities.define',args)
   const request = {ref:'host.catalog.create',mode:'run',operationId:'create',args:definition}
   await assert.rejects(define(request),{code:'INVALID_INPUT'})
-  await assert.rejects(define({...request,target:'GamePC'}),{code:'TARGET_MISMATCH'})
-  await assert.rejects(define({...request,ref:'remote.catalog.create',target:'GamePC'}),{code:'PEER_UNAVAILABLE'})
+  await assert.rejects(define({...request,target:'Atlas-7'}),{code:'TARGET_MISMATCH'})
+  await assert.rejects(define({...request,ref:'remote.catalog.create',target:'Atlas-7'}),{code:'PEER_UNAVAILABLE'})
   await assert.rejects(define({ref:'host.catalog.create',mode:'read',args:definition}),{code:'READ_ONLY_REQUIRED'})
   assert.equal((await define({ref:'host.catalog.create'})).readOnly,false)
-  const written = await define({...request,target:'StreamingPC'})
+  const written = await define({...request,target:'Borealis_2'})
   assert.equal(written.id,definition.id)
-  const stale = {...request,target:'StreamingPC',operationId:'duplicate'}
+  const stale = {...request,target:'Borealis_2',operationId:'duplicate'}
   for (let i=0;i<2;i++) await assert.rejects(define(stale),{code:'STALE_REVISION'})
   const status = await define({ref:'host.operation.status',mode:'read',args:{operationId:'duplicate'}})
   assert.equal(status.declined,'STALE_REVISION')
-  assert.equal((await define({ref:'host.custom.info',mode:'read'})).machine,'StreamingPC')
+  assert.equal((await define({ref:'host.custom.info',mode:'read'})).machine,'Borealis_2')
   await assert.rejects(define({ref:'host.file.read',mode:'read',
     args:{path:join(stateDir,'operations.sqlite')}}),{code:'PROTECTED_STATE'})
 })
 
 test('configuration is strict and state databases cannot be redirected',t=>{
   const {stateDir} = fixture(t)
-  for (const options of [{stateDir:'.'},{machine:'Unknown'},{compact:'true'},{extra:true}])
-    assert.throws(()=>createApp({machine:'GamePC',stateDir,...options}),{code:'INVALID_CONFIG'})
+  for (const options of [{stateDir:'.'},{machine:'Invalid/id'},{compact:'true'},{extra:true}])
+    assert.throws(()=>createApp({machine:'Atlas-7',stateDir,...options}),{code:'INVALID_CONFIG'})
   const other = join(stateDir,'unrelated')
   writeFileSync(other,'unrelated')
   linkSync(other,join(stateDir,'catalog.sqlite'))
-  assert.throws(()=>createApp({machine:'GamePC',stateDir}),{code:'UNSAFE_STATE'})
+  assert.throws(()=>createApp({machine:'Atlas-7',stateDir}),{code:'UNSAFE_STATE'})
   assert.equal(readFileSync(other,'utf8'),'unrelated')
 })
 
@@ -197,7 +232,7 @@ for (const name of ['operations','incidents','catalog','continuity']) {
       await run(dispatch,'file.stage',{path,content:'candidate',expectedSha256:sha256},'once')
       const file = join(stateDir,name+'.sqlite')
       const other = join(stateDir,'other')
-      const second = createApp({machine:'GamePC',stateDir:other})
+      const second = createApp({machine:'Atlas-7',stateDir:other})
       second.close()
       // Close before moving any SQLite file. No retained WAL or live test handles.
       const sealed = join(stateDir,'prior')
@@ -229,7 +264,7 @@ test('receipt replay uses original revision even after disable, enable and delet
     assert.equal(replay.previewRetained,false)
     await assert.rejects(run(dispatch,'file.stage',{...args,content:'different'},'once'),{code:'OPERATION_CONFLICT'})
     await assert.rejects(run(dispatch,'file.apply',args,'once'),{code:'OPERATION_CONFLICT'})
-    await assert.rejects(run(dispatch,'file.stage',args,'once','StreamingPC'),{code:'TARGET_MISMATCH'})
+    await assert.rejects(run(dispatch,'file.stage',args,'once','Borealis_2'),{code:'TARGET_MISMATCH'})
   }
 })
 
@@ -248,8 +283,8 @@ test('four concurrent processes initialize the same directory once',async t=>{
   const {open,stateDir} = fixture(t)
   const script = `
     import {createApp} from '${new URL('../src/app.mjs',import.meta.url).href}'
-    const app = createApp({machine:'GamePC',stateDir:process.argv[1]})
-    await app.dispatch('capabilities.run',{ref:'host.catalog.create',target:'GamePC',
+    const app = createApp({machine:'Atlas-7',stateDir:process.argv[1]})
+    await app.dispatch('capabilities.run',{ref:'host.catalog.create',target:'Atlas-7',
       operationId:'parallel',args:${JSON.stringify(definition)}})
     app.close()
   `
@@ -276,8 +311,8 @@ test('inspect conflict heads and select explicit existing branch or tombstone',a
   const row = await run(dispatch,'catalog.create',definition,'create')
   const all = (await read(dispatch,'catalog.list',{limit:50})).items
   const handlers = all.map(item=>item.handler)
-  const primary = new Catalog(join(stateDir,'catalog.sqlite'),'GamePC',handlers)
-  const peer = new Catalog(':memory:','StreamingPC',handlers)
+  const primary = new Catalog(join(stateDir,'catalog.sqlite'),'Atlas-7',handlers)
+  const peer = new Catalog(':memory:','Borealis_2',handlers)
   try {
     peer.merge(primary.exportChanges())
     const id = row.id
@@ -322,7 +357,7 @@ test('the ledger from another installation fails even at the original file ident
   const file = join(stateDir,'operations.sqlite')
   const before = statSync(file)
   const other = join(stateDir,'other')
-  createApp({stateDir:other,machine:'GamePC'}).close()
+  createApp({stateDir:other,machine:'Atlas-7'}).close()
   writeFileSync(file,readFileSync(join(other,'operations.sqlite')))
   assert.equal(statSync(file).ino,before.ino)
   assert.throws(()=>open(),{code:'STATE_DISCONTINUITY'})
@@ -391,8 +426,8 @@ test('resolving a conflict to a disabled branch preserves its comment state',asy
   const dispatch = open()
   const row = await run(dispatch,'catalog.create',definition,'create')
   const handlers = (await read(dispatch,'catalog.list',{limit:50})).items.map(item=>item.handler)
-  const primary = new Catalog(join(stateDir,'catalog.sqlite'),'GamePC',handlers)
-  const peer = new Catalog(':memory:','StreamingPC',handlers)
+  const primary = new Catalog(join(stateDir,'catalog.sqlite'),'Atlas-7',handlers)
+  const peer = new Catalog(':memory:','Borealis_2',handlers)
   try {
     peer.merge(primary.exportChanges())
     const id = row.id
@@ -406,5 +441,65 @@ test('resolving a conflict to a disabled branch preserves its comment state',asy
   } finally {
     primary.close()
     peer.close()
+  }
+})
+
+test('a fresh MCP worker activates display and search defaults without trusting a peer hint',async t=>{
+  const stateDir=mkdtempSync(join(tmpdir(),'twin-profile-'))
+  const machine='Harbor_42'
+  const apps=[]
+  t.after(()=>{
+    for (const app of apps.reverse()) app.close()
+    rmSync(stateDir,{recursive:true,force:true})
+  })
+  const first=createApp({machine,stateDir})
+  apps.push(first)
+  const {revision,values}=first.settings.current()
+  first.settings.save({revision,values:{...values,serverTitle:'工房 MCP',searchLimit:1,compact:true,peerId:'Ridge_75'}})
+
+  async function protocol(app) {
+    const handle=(id,method,params={})=>app.handle({jsonrpc:'2.0',id,method,params})
+    const initialized=await handle(1,'initialize',
+      {protocolVersion:'2025-11-25',clientInfo:{name:'test',version:'1'},capabilities:{}})
+    await app.handle({jsonrpc:'2.0',method:'notifications/initialized'})
+    const list=await handle(2,'tools/list')
+    return {info:initialized.result.serverInfo,tools:list.result.tools,handle}
+  }
+
+  const fresh=createApp({machine,stateDir})
+  apps.push(fresh)
+  const before=await protocol(first)
+  const after=await protocol(fresh)
+  assert.equal(before.info.title,machine)
+  assert.equal(before.tools.length,4)
+  assert.equal(after.info.name,before.info.name)
+  assert.equal(after.info.title,'工房 MCP')
+  assert.equal(after.tools.length,2)
+  const search=after.tools.find(tool=>tool.name==='capabilities.search')
+  assert.equal(search.inputSchema.properties.limit.default,1)
+  assert.equal(fresh.settings.current().values.peerId,'Ridge_75')
+  assert.deepEqual(after.tools.find(tool=>tool.name==='capabilities.define').inputSchema.properties.target.enum,[machine])
+  assert.equal((await fresh.dispatch('capabilities.define',{ref:'host.system.info',mode:'read'})).machine,machine)
+  await assert.rejects(fresh.dispatch('capabilities.define',{ref:'remote.system.info',mode:'read'}),{code:'PEER_UNAVAILABLE'})
+  const query={query:'file'}
+  assert.ok((await first.dispatch('capabilities.search',query)).matches.length>1)
+  assert.equal((await fresh.dispatch('capabilities.search',query)).matches.length,1)
+  assert.ok((await fresh.dispatch('capabilities.search',{...query,limit:3})).matches.length>1)
+  const conflicting=createApp({machine,stateDir,compact:false,peerMachine:'Other_99'})
+  apps.push(conflicting)
+  const standalone=await protocol(conflicting)
+  assert.equal(conflicting.settings.current().values.peerId,'Ridge_75')
+  assert.equal(standalone.tools.length,4)
+  assert.deepEqual(standalone.tools.find(tool=>tool.name==='capabilities.run').inputSchema.properties.target.enum,[machine])
+  assert.equal((await read(conflicting.dispatch,'system.info')).machine,machine)
+  await assert.rejects(conflicting.dispatch('capabilities.read',{ref:'remote.system.info'}),{code:'PEER_UNAVAILABLE'})
+
+  for (const target of ['Ridge_75','Other_99']) {
+    const args={ref:'remote.catalog.disable',target,operationId:'unpaired'}
+    const compact=await after.handle(3,'tools/call',
+      {name:'capabilities.define',arguments:{...args,mode:'run'}})
+    const full=await standalone.handle(3,'tools/call',{name:'capabilities.run',arguments:args})
+    assert.equal(compact.error?.code,-32602)
+    assert.equal(full.error?.code,-32602)
   }
 })

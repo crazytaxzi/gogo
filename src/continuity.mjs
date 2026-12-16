@@ -47,6 +47,8 @@ function verify(path,name,machine,token) {
 
 // One SQLite write lock serializes startup, including first enrollment. A crash
 // that leaves partial stores never authorizes another installation over them.
+import { openSettings } from './settings.mjs'
+
 export function openState(stateDir,machine,initialize) {
   mkdirSync(stateDir,{recursive:true,mode:0o700})
   const dir = inspect(stateDir)
@@ -115,6 +117,7 @@ export function openState(stateDir,machine,initialize) {
       reserve:(id,digest)=>claim.run(id,digest).changes===1,
       close:()=>db.close()
     }
+    const settings = openSettings(db,machine,assertPresent)
     const result = initialize(path,witness)
     if (!installed) {
       for (const name of names) {
@@ -132,7 +135,7 @@ export function openState(stateDir,machine,initialize) {
     }
     db.exec('COMMIT')
     assertPresent()
-    return {...result,assertPresent,protectedPath,witness}
+    return {...result,assertPresent,protectedPath,witness,settings}
   } catch (error) {
     db?.close()
     if (error.code==='ERR_SQLITE_ERROR' || error instanceof SyntaxError) check(false)

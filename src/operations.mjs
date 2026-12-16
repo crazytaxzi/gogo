@@ -10,20 +10,18 @@ function requireValid(condition, code = 'INVALID_OPERATION') {
   if (!condition) throw failure(code);
 }
 
-function machineName(machine) {
-  return machine === 'GamePC' || machine === 'StreamingPC';
-}
+import { validId as machineName, validPeer } from './settings.mjs';
 
 function toolId(id) {
   return typeof id === 'string' && /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$/.test(id)
     && !/^(host|remote)\./.test(id);
 }
 
-export function resolveTarget(machine, ref) {
+export function resolveTarget(machine, ref, other) {
   requireValid(machineName(machine), 'INVALID_MACHINE');
   const parts = typeof ref === 'string' && /^(host|remote)\.(.+)$/.exec(ref);
   requireValid(parts && toolId(parts[2]), 'INVALID_REFERENCE');
-  const other = machine === 'GamePC' ? 'StreamingPC' : 'GamePC';
+  if (parts[1] === 'remote') requireValid(validPeer(machine,other), 'PEER_UNAVAILABLE');
   return { target: parts[1] === 'host' ? machine : other, id: parts[2] };
 }
 

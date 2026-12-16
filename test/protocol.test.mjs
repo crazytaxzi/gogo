@@ -9,15 +9,33 @@ const hello = (protocolVersion = '2025-11-25') => request('initialize', {
 });
 const call = (name, args) => request('tools/call', {name:'capabilities.' + name, arguments:args});
 const ref = 'host.files.edit';
-const write = {ref, target:'GamePC', operationId:'edit-12345678'};
+const write = {ref, target:'Atlas-7', operationId:'edit-12345678'};
 const make = (compact = false, dispatch = async (name, args) => ({name,args})) =>
-  createProtocol({machine:'GamePC', compact, dispatch});
+  createProtocol({machine:'Atlas-7', compact, dispatch});
 async function ready(...options) {
   const rpc = make(...options);
   assert.ok((await rpc(hello())).result);
   assert.equal(await rpc(initialized), undefined);
   return rpc;
 }
+
+test('dynamic peer identity applies to compact write schemas and validation on the same connection',async()=>{
+  let peer='Borealis_2';
+  const rpc=createProtocol({machine:'Atlas-7',compact:true,getPeerId:()=>peer,dispatch:async()=>({ok:true})});
+  await rpc(hello());
+  await rpc(initialized);
+  const targets=async()=>{
+    const schema=(await rpc(request('tools/list'))).result.tools[1].inputSchema;
+    assert.deepEqual(schema.properties.target.enum,schema.oneOf[2].properties.target.enum);
+    return schema.properties.target.enum;
+  };
+  assert.deepEqual(await targets(),['Atlas-7','Borealis_2']);
+  peer='Cygnus';
+  assert.deepEqual(await targets(),['Atlas-7','Cygnus']);
+  assert.equal((await rpc(call('define',{...write,mode:'run',target:'Borealis_2'}))).error.code,-32602);
+  peer='';
+  assert.deepEqual(await targets(),['Atlas-7']);
+});
 
 test('strict lifecycle, negotiation and ping', async () => {
   for (const version of ['2025-06-18','2025-11-25','unknown']) {
@@ -28,7 +46,7 @@ test('strict lifecycle, negotiation and ping', async () => {
     assert.equal((await rpc(request('initialize'))).error.code, -32602);
     const {result} = await rpc(hello(version));
     assert.equal(result.protocolVersion, version === 'unknown' ? '2025-11-25' : version);
-    assert.match(result.serverInfo.name, /GamePC/);
+    assert.match(result.serverInfo.name, /Atlas-7/);
     assert.deepEqual(result.capabilities, {tools:{}});
     assert.ok((await rpc(request('tools/list'))).error);
     assert.ok((await rpc(hello())).error);
@@ -84,7 +102,7 @@ test('compact mode cannot infer write authority or accept unused parameters', as
   let count = 0;
   const rpc = await ready(true, async () => {count++; return {};});
   for (const args of [write,{ref,args:{}},{ref,mode:'write'},{...write,mode:'read'},
-    {ref,mode:'run',target:'GamePC'},{ref,mode:'run',operationId:write.operationId}]) {
+    {ref,mode:'run',target:'Atlas-7'},{ref,mode:'run',operationId:write.operationId}]) {
     assert.ok((await rpc(call('define',args))).error);
   }
   assert.ok((await rpc(call('run',write))).error);

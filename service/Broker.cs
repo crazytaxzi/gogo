@@ -7,11 +7,17 @@ sealed class Broker : IDisposable
 {
     readonly CancellationTokenSource stop = new();
     readonly NamedPipeServerStream pipe;
+    readonly SessionMonitor? desktop;
     public Task Completion { get; }
 
     Broker(Settings settings, LocalAccount owner, NamedPipeServerStream pipe)
     {
         this.pipe = pipe;
+        if (settings.DesktopUser != null)
+        {
+            desktop = new SessionMonitor(settings.Pipe + "-desktop", settings.DesktopUser);
+            settings = settings with { StatusChannel = desktop.Channel };
+        }
         Completion = ListenAsync(settings, owner, stop.Token);
     }
 
@@ -30,7 +36,11 @@ sealed class Broker : IDisposable
         {
             await Worker.PreflightAsync(settings);
             var broker = new Broker(settings, owner, pipe);
-            if (broker.Completion.IsCompleted) await broker.Completion;
+            if (broker.Completion.IsCompleted)
+            {
+                broker.Dispose();
+                throw new HostFailure("BROKER_STOPPED");
+            }
             return broker;
         }
         catch
@@ -64,7 +74,12 @@ sealed class Broker : IDisposable
     public void Dispose()
     {
         stop.Cancel();
-        try { Completion.WaitAsync(TimeSpan.FromSeconds(7)).GetAwaiter().GetResult(); }
+        try
+        {
+            var stopped = desktop == null ? Completion :
+                Task.WhenAll(Completion, desktop.DisposeAsync().AsTask());
+            stopped.WaitAsync(TimeSpan.FromSeconds(7)).GetAwaiter().GetResult();
+        }
         finally
         {
             pipe.Dispose();

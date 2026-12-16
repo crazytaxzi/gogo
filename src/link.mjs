@@ -43,14 +43,16 @@ function* batches(packet) {
 // The caller owns an already authenticated, ordered SSH byte stream. There
 // are just two frame types. Heartbeats advertise an immutable snapshot until
 // all of its batches have been sent. No bulk data or request dispatcher.
+import { validPeer } from './settings.mjs'
+
 export function startLink(options) {
   check(options && Object.getPrototypeOf(options)===Object.prototype && Reflect.ownKeys(options).every(
-    key=>['machine','input','output','snapshot','merge','health','intervalMs'].includes(key)),'INVALID_CONFIG')
-  const {machine,input,output,snapshot,merge,health,intervalMs=1000}=options
-  check(machine==='GamePC' || machine==='StreamingPC','INVALID_MACHINE')
+    key=>['machine','peer','input','output','snapshot','merge','health','intervalMs','onClose'].includes(key)),'INVALID_CONFIG')
+  const {machine,peer,input,output,snapshot,merge,health,intervalMs=1000,onClose}=options
+  check(validPeer(machine,peer),'INVALID_MACHINE')
+  check(onClose===undefined || typeof onClose==='function','INVALID_CONFIG')
   check(input?.readable && output?.writable && [snapshot,merge,health].every(fn=>typeof fn==='function') &&
     Number.isSafeInteger(intervalMs) && intervalMs>0 && intervalMs<=2**31-1,'INVALID_CONFIG')
-  const peer=machine==='GamePC'?'StreamingPC':'GamePC'
   const envelope={v:1,from:machine,to:peer}
   const buffer=Buffer.alloc(frameLimit)
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
@@ -78,6 +80,7 @@ export function startLink(options) {
     input.unref?.()
     advertised=outgoing=null
     incoming=[]
+    onClose?.()
   }
 
   function write(frame) {

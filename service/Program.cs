@@ -5,30 +5,40 @@ namespace Sentionce.Service;
 
 sealed class HostFailure(string reason) : Exception(reason);
 
-sealed record Settings(string Machine, string State, string Pipe, bool Compact, bool Foreground)
+sealed record Settings(string Machine, string State, string Pipe, bool Compact, bool Foreground,
+    System.Security.Principal.SecurityIdentifier? DesktopUser = null, string? StatusChannel = null, string ServiceId = "SentionceTwinR6")
 {
     public static Settings Parse(string[] args)
     {
-        string? machine = null, state = null, pipe = null;
+        string? machine = null, state = null, pipe = null, serviceId = null;
         bool compact = false, foreground = false;
+        System.Security.Principal.SecurityIdentifier? desktop = null;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
             {
                 case "--machine" when machine == null && i + 1 < args.Length: machine = args[++i]; break;
                 case "--state" when state == null && i + 1 < args.Length: state = args[++i]; break;
+                case "--service-name" when serviceId == null && i + 1 < args.Length: serviceId = args[++i]; break;
                 case "--pipe" when pipe == null && i + 1 < args.Length: pipe = args[++i]; break;
+                case "--desktop-user" when desktop == null && i + 1 < args.Length:
+                    try { desktop = new System.Security.Principal.SecurityIdentifier(args[++i]); }
+                    catch (ArgumentException) { throw new HostFailure("INVALID_CONFIG"); }
+                    break;
                 case "--compact" when !compact: compact = true; break;
                 case "--foreground" when !foreground: foreground = true; break;
                 default: throw new HostFailure("INVALID_CONFIG");
             }
         }
-        if (machine is not ("GamePC" or "StreamingPC") || pipe == null ||
+        if (serviceId != null && !Regex.IsMatch(serviceId, @"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\z"))
+            throw new HostFailure("INVALID_CONFIG");
+        if (machine == null || !Regex.IsMatch(machine, @"\A(?!(?i:host|remote)\z)[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z") || pipe == null ||
             !Regex.IsMatch(pipe, @"\A[A-Za-z0-9_-]{1,100}\z") ||
             state == null || !Regex.IsMatch(state, @"\A[A-Za-z]:[\\/]") ||
             !Directory.Exists(state))
             throw new HostFailure("INVALID_CONFIG");
-        return new(machine, Path.GetFullPath(state), pipe, compact, foreground);
+        if (desktop != null && pipe.Length > 92) throw new HostFailure("INVALID_CONFIG");
+        return new(machine, Path.GetFullPath(state), pipe, compact, foreground, desktop, ServiceId: serviceId ?? "SentionceTwinR6");
     }
 }
 
@@ -40,7 +50,7 @@ sealed class TwinService : ServiceBase
     public TwinService(Settings settings)
     {
         this.settings = settings;
-        ServiceName = "SentionceTwinR6";
+        ServiceName = settings.ServiceId;
         AutoLog = false;
         CanShutdown = CanStop = true;
     }
@@ -81,6 +91,20 @@ sealed class TwinService : ServiceBase
     {
         try
         {
+            if (args.Length == 3 && args[0] is "--session-agent" or "--session-monitor" or "--session-presence")
+            {
+                if (!Regex.IsMatch(args[1], @"\A[A-Za-z0-9_-]{1,100}\z") ||
+                    !Regex.IsMatch(args[2], @"\AS-1-[0-9-]{3,180}\z"))
+                    throw new HostFailure("INVALID_CONFIG");
+                var peer = new System.Security.Principal.SecurityIdentifier(args[2]);
+                if (args[0] == "--session-monitor")
+                    await SessionMonitor.ObserveAsync(args[1], peer);
+                else if (args[0] == "--session-agent")
+                    await SessionAgent.SuperviseAsync(args[1], peer);
+                else
+                    await SessionAgent.RunAsync(args[1], peer);
+                return 0;
+            }
             var settings = Settings.Parse(args);
             if (!settings.Foreground)
             {

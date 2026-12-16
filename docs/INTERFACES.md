@@ -4,7 +4,7 @@
 
 ## Connect a trusted local client
 
-Start `node src/main.mjs --machine GamePC --state <absolute-directory>` from the repository root. Substitute a real, private test directory. Select `StreamingPC` for the other role with **different state**. The process accepts newline-delimited JSON-RPC over stdio. Do not send HTTP headers or log lines to its input. The worker can access files available to the account running it.
+Start `node src/main.mjs --machine Node-A --state <absolute-directory>` from the repository root. Substitute a real, private test directory. Select a distinct installation ID such as `Node-B` for a second worker and give it **different state**. Use the same ID when reopening an existing directory. See the [installation ID rules](ARCHITECTURE.md). The process accepts newline-delimited JSON-RPC over stdio. Do not send HTTP headers or log lines to its input. The worker can access files available to the account running it.
 
 Send these messages individually, waiting for each request's response. The initialized notification has no response. The implementation negotiates `2025-11-25` and `2025-06-18`.
 
@@ -23,14 +23,14 @@ Expect a tool list, search matches, a description with an input schema and a loc
 
 | Default tool | Arguments inside `params.arguments` |
 | --- | --- |
-| `capabilities.search` | Nonblank `query` and optional `limit` from 1 through 50, default 3 |
+| `capabilities.search` | Nonblank `query` and optional `limit` from 1 through 50. The saved search limit supplies the default, initially 3. |
 | `capabilities.describe` | `ref` |
 | `capabilities.read` | `ref` and optional `args` for a read-only handler |
 | `capabilities.run` | `ref`, `target`, `operationId` and any required handler fields in `args` |
 
-With `--compact`, search stays the same. Call `capabilities.define` with `mode` set to `describe`, `read` or `run` for the other operations. Omitting the mode describes the reference. `define` is the dispatch interface, not a code loader.
+Enable the compact profile with `--compact` or the saved preference. Search stays the same. Restart the worker after changing its title, profile, default search limit or expected peer ID. Call `capabilities.define` with `mode` set to `describe`, `read` or `run` for the other operations. Omitting the mode describes the reference. `define` is the dispatch interface, not a code loader.
 
-Use `host.` for the selected role. A write's `target` must match the physical role name. Use a distinct operation ID of 1–128 ASCII letters, digits, underscores or hyphens per intent. Keep it unchanged on a retry. The JSON-RPC request ID only correlates messages. `remote.mcp.heart` requires a connected peer with an observed state. Ordinary remote tools are unavailable.
+Use `host.` for the local installation. A write's `target` must match its installation ID. Use a distinct operation ID of 1–128 ASCII letters, digits, underscores or hyphens per intent. Keep it unchanged on a retry. The JSON-RPC request ID only correlates messages. `remote.mcp.heart` requires an enrolled, authenticated peer with an observed state. A saved peer ID alone does not advertise a destination. Ordinary remote tools are unavailable.
 
 ## Handler inventory
 
@@ -48,6 +48,21 @@ Prefix the following IDs with `host.` for calls. Always fetch the current schema
 | `catalog.resolve` | Supply `id`, current `expectedRevision` and selected branch revision as `choice`. Check the chosen branch for deletion before resolving. |
 | `incident.decide` | Supply current `incidentId`, integer `revision` and `decision` of `hold`, `help` or `release`. Refresh on a stale decision. |
 | `operation.status` | Look up a mutation by `operationId`. The status view omits the original arguments and result payload. |
+
+## Desktop field on local health reads
+
+Call `host.mcp.heart` through either read profile. The `desktop` object describes the current local observation separately from incident evidence. It never contains an account or session identifier.
+
+| Status | Meaning |
+| --- | --- |
+| `unconfigured` | This worker has no desktop observer. This is normal for standalone stdio. |
+| `waiting` | No fresh reply from the intended physical session. |
+| `unavailable` | The agent replied but its desktop cannot receive input. |
+| `ready` | A recent positive observation. `ageMs` includes transport time and must be under 3,000. |
+| `stopped` | The monitor stopped. |
+| `unknown` | The observer response failed validation, expired in transit or timed out. |
+
+Keep desktop-dependent work pending unless the session can be independently revalidated. A successful background call can coexist with any of these statuses.
 
 ## Reversible file edits
 

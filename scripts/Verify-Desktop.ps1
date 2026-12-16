@@ -41,7 +41,7 @@ try {
     Write-Output "Engineering build $run"
     $project=Join-Path $root 'desktop\Twin.csproj'
     $config=Join-Path $root 'desktop\NuGet.Config'
-    $modules=@('app','catalog','check','console','continuity','incidents','link','main','operations','peer','protocol','tools')
+    $modules=@('app','catalog','check','console','continuity','enrollment','incidents','link','main','operations','peer','protocol','settings','tools')
     $sources=@($modules | ForEach-Object {"src\$_.mjs"}) + @('src\ui\console.js','src\ui\index.html','src\ui\style.css')
     foreach($variant in @('ordinary','qa')){
         $dir=Join-Path $run $variant
@@ -119,7 +119,7 @@ try {
         $proof=$new[0].FullName
         Write-Output "QA evidence $proof"
         if($code -ne 0){throw "QA failed. Inspect $proof"}
-        foreach($name in @('PASS.txt','Overview.png','Activity.png','Toolbox.png','Alert.png','Incident.png')){
+        foreach($name in @('PASS.txt','Overview.png','Activity.png','Toolbox.png','Alert.png','Incident.png','Settings.png')){
             if((Get-Item -LiteralPath (Join-Path $proof $name)).Length -eq 0){throw "Empty $name"}
         }
         Get-Content -LiteralPath (Join-Path $proof 'PASS.txt')

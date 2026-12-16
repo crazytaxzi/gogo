@@ -78,7 +78,7 @@
     <path d="M17 3H9a6 6 0 0 0 0 12h13" stroke="#4dffc0"/>
     <path d="M37 8q-1-5-6-5h-8l-6 9h13a6.5 6.5 0 0 1 0 13h-7M3 20q1 5 6 5h8l6-9" stroke="#bf72ff"/>
   </svg>
-  Sentionce MCP <b>//</b><i></i>
+  <span id="brandTitle">Sentionce MCP</span> <b>//</b><i></i>
 </header>
 <aside>
   <button id="menu" aria-label="Collapse sidebar" aria-expanded="true" aria-controls="navigation"><svg viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></svg></button>
@@ -86,8 +86,9 @@
     <button id="homeNav" aria-current="page" aria-label="Overview" title="Overview"><svg><use href="#home"/></svg><span>Overview</span></button>
     <button id="toolsNav" aria-label="Toolbox" title="Toolbox"><svg><use href="#case"/></svg><span>Toolbox</span></button>
     <button id="activityNav" aria-label="Activity" title="Activity"><svg><use href="#pulse"/></svg><span>Activity</span></button>
+    <button id="settingsNav" aria-label="Settings" title="Settings"><svg><use href="#chip"/></svg><span>Settings</span></button>
   </nav>
-  <small>Revision 6 preview</small>
+  <small id="localLabel"></small>
 </aside>
 <main>
   <div class="bar">
@@ -95,7 +96,7 @@
     <select id="density" aria-label="Display density"><option value="standard">Standard view</option><option value="compact">Compact view</option></select>
     <button id="refresh" aria-label="Refresh status" title="Refresh status"><svg viewBox="0 0 24 24"><path d="M22 3v6h-6M2 21v-6h6M3 10a9 9 0 0 1 16-4l3 3M2 15l3 3a9 9 0 0 0 16-4"/></svg></button>
   </div>
-  <p id="notice" role="status">Reading local status…</p>
+  <p id="notice" role="status" tabindex="-1">Reading local status…</p>
   <div id="content" hidden>
     <section id="incident" hidden aria-labelledby="warning">
       <svg viewBox="0 0 24 24"><path d="M10 4Q12 1 14 4l9 15q1 2-2 2H3q-3 0-2-2Z M12 9v5m0 3v.2"/></svg>
@@ -106,22 +107,22 @@
     </section>
     <section id="overview">
       <div class="twins">
-        <div class="pc game">
+        <div class="pc left">
           <svg class="tower" aria-hidden="true"><use href="#tower"/></svg>
-          <div><h2>GamePC</h2><span id="gameStatus"></span><small id="gameAge"></small></div>
+          <div><h2 id="leftName"></h2><span id="leftStatus"></span><small id="leftAge"></small></div>
         </div>
         <div class="cable">
           <div><svg><use href="#link"/></svg><span id="linkStatus"></span></div>
           <div id="line" aria-hidden="true"><i></i><i></i><i></i></div>
           <button id="openTools"><svg aria-hidden="true"><use href="#kit"/></svg><strong id="toolCount"></strong></button>
         </div>
-        <div class="pc stream">
+        <div class="pc right">
           <svg class="tower" aria-hidden="true"><use href="#tower"/></svg>
-          <div><h2>StreamingPC</h2><span id="streamStatus"></span><small id="streamAge"></small></div>
+          <div><h2 id="rightName"></h2><span id="rightStatus"></span><small id="rightAge"></small></div>
         </div>
       </div>
       <table>
-        <thead><tr><th>Service health</th><th class="game">GamePC</th><th class="stream">StreamingPC</th></tr></thead>
+        <thead><tr><th>Service health</th><th class="left" scope="col" id="leftHealth"></th><th class="right" scope="col" id="rightHealth"></th></tr></thead>
         <tbody id="health"></tbody>
       </table>
       <small id="observed"></small>
@@ -129,6 +130,39 @@
     <section id="tools" hidden>
       <div class="bar"><h2 id="toolsTitle"></h2><input id="search" type="search" placeholder="Search tools" aria-label="Search tools"></div>
       <div id="catalog"></div>
+    </section>
+    <section id="settings" hidden aria-labelledby="settingsHeading">
+      <h2 id="settingsHeading">Console preferences</h2>
+      <p>Local routing ID <strong id="routingId"></strong>. Display names and placement leave existing work assigned to this installation.</p>
+      <form id="preferences" aria-describedby="activation">
+        <fieldset >
+          <legend>Appearance</legend>
+          <label for="localName">Local display name</label><input id="localName" required maxlength="64">
+          <label for="peerName">Peer display name</label><input id="peerName" required maxlength="64">
+          <label for="localSide">Local position and color</label>
+          <select id="localSide"><option value="left">Left in violet</option><option value="right">Right in mint</option></select>
+        </fieldset>
+        <fieldset>
+          <legend>New MCP connections</legend>
+          <p id="activation">Names and layout update on save. Restart the MCP connection to use the new defaults. The expected peer ID checks identity on an authenticated connection. Pairing is separate.</p>
+          <label for="serverTitle">MCP server title</label><input id="serverTitle" required maxlength="64">
+          <label for="searchLimit">Default search results</label><input id="searchLimit" type="number" required min="1" max="50" step="1">
+          <label for="peerId">Expected peer ID (optional)</label><input id="peerId" maxlength="64" spellcheck="false">
+          <label for="compactMode">Use the compact MCP interface by default</label><input id="compactMode" type="checkbox">
+        </fieldset>
+        <div class="settings-actions">
+          <button id="previewSettings" type="button" aria-expanded="false" aria-controls="settingsPreview">Preview</button>
+          <button id="cancelSettings" type="button">Cancel edits</button>
+          <button id="restoreSettings" type="button" disabled>Load previous values</button>
+          <button id="saveSettings" type="submit">Save settings</button>
+        </div>
+        <p id="settingsMessage" role="status" tabindex="-1"></p>
+        <section id="settingsPreview" hidden aria-labelledby="previewTitle">
+          <h3 id="previewTitle"></h3>
+          <p><strong class="left" id="previewLeft"></strong> / <strong class="right" id="previewRight"></strong></p>
+          <p id="previewConnection"></p>
+        </section>
+      </form>
     </section>
     <section id="events">
       <div class="bar">

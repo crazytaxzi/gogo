@@ -1,4 +1,4 @@
-const machines = ['GamePC', 'StreamingPC'];
+import { validId, validPeer } from './settings.mjs';
 const latest = '2025-11-25';
 const record = value => value !== null && typeof value === 'object' &&
   [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -13,11 +13,12 @@ const ref = {
 };
 const args = {type:'object'};
 const operationId = {type:'string', pattern:'^[A-Za-z0-9_-]{1,128}$'};
+function makeSchemas(machines,searchLimit) {
 const target = {type:'string', enum:machines};
 const writeFields = {ref, args, operationId, target};
 const writeRequired = ['ref', 'operationId', 'target'];
 const schemas = {
-  search: object({query:{type:'string',pattern:'\\S'}, limit:{type:'integer',minimum:1,maximum:50,default:3}}, ['query']),
+  search: object({query:{type:'string',pattern:'\\S'}, limit:{type:'integer',minimum:1,maximum:50,default:searchLimit}}, ['query']),
   describe: object({ref}, ['ref']),
   read: object({ref, args}, ['ref']),
   run: object(writeFields, writeRequired),
@@ -30,8 +31,10 @@ const schemas = {
     ]
   }
 };
+return schemas;
+}
 const descriptions = {
-  search:'Find ready capabilities. Returns three matches by default.',
+  search:'Find ready capabilities.',
   describe:'Inspect a capability and its current input schema.',
   read:'Invoke a read-only capability.',
   run:'Run a write on the named physical target. Reuse the operation ID only for identical retries.',
@@ -62,14 +65,18 @@ function toolResult(value, isError = false) {
   };
 }
 
-export function createProtocol({machine, compact = false, dispatch}) {
-  if (!machines.includes(machine) || typeof compact !== 'boolean' || typeof dispatch !== 'function') {
+export function createProtocol({machine, getPeerId = () => '', title = machine, searchLimit = 3, compact = false, dispatch}) {
+  if (!validId(machine) || typeof getPeerId !== 'function' || typeof compact !== 'boolean' || typeof dispatch !== 'function') {
     throw Object.assign(new Error('Invalid protocol configuration'), {code:'INVALID_CONFIG'});
   }
   const names = compact ? ['search','define'] : ['search','describe','read','run'];
-  const tools = names.map(key => ({
-    name:'capabilities.' + key, description:descriptions[key], inputSchema:schemas[key]
-  }));
+  function currentTools() {
+    const peerId = getPeerId();
+    const schemas = makeSchemas(validPeer(machine,peerId) ? [machine,peerId] : [machine],searchLimit);
+    return names.map(key => ({
+      name:'capabilities.' + key, description:descriptions[key], inputSchema:schemas[key]
+    }));
+  }
   let state = 'new';
 
   return async message => {
@@ -102,16 +109,16 @@ export function createProtocol({machine, compact = false, dispatch}) {
       return respond({
         protocolVersion:protocolVersion === '2025-06-18' ? protocolVersion : latest,
         capabilities:{tools:{}},
-        serverInfo:{name:'Twin ' + machine, version:'0.1.0'}
+        serverInfo:{name:'Twin ' + machine, title, version:'0.1.0'}
       });
     }
     if (state !== 'ready') return fail(-32002,'Server not initialized');
     if (method === 'tools/list') {
-      return only(params,['_meta']) ? respond({tools:structuredClone(tools)}) : badParams();
+      return only(params,['_meta']) ? respond({tools:structuredClone(currentTools())}) : badParams();
     }
     if (method !== 'tools/call') return fail(-32601,'Method not found');
     if (!only(params,['name','arguments','_meta'])) return badParams();
-    const tool = tools.find(item => item.name === params.name);
+    const tool = currentTools().find(item => item.name === params.name);
     if (!tool || !accepts(tool.inputSchema, params.arguments)) return badParams();
     try {
       const result = await dispatch(tool.name, params.arguments);

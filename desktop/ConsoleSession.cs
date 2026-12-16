@@ -18,8 +18,12 @@ internal record Evidence(bool? Service, bool? Internet, bool? Peer);
 internal record Heart(string Machine, string State, string? IncidentId, long Revision, bool Held,
     bool Requested, string? ObservedAt, Evidence Evidence);
 internal record Memory(long TotalBytes, long AvailableBytes);
+internal record Profile(int Version, string LocalName, string PeerName, string PeerId, string ServerTitle,
+    string LocalSide, bool Compact, int SearchLimit);
+internal record Preferences(long Revision, Profile Values, Profile? Previous);
+internal record SaveProfile(long Revision, Profile Values);
 internal record Status(string Machine, string UpdatedAt, Heart Heart, Tool[] Tools, Entry[] Activity,
-    Memory Memory, double UptimeSeconds);
+    Memory Memory, double UptimeSeconds, Preferences Settings);
 
 internal sealed class ConsoleSession(string machine, string state) : IDisposable
 {
@@ -76,6 +80,18 @@ internal sealed class ConsoleSession(string machine, string state) : IDisposable
         if (status == null || status.Machine != machine || status.Heart.Machine != machine)
             throw new InvalidDataException();
         return status;
+    }
+
+    internal async Task<string?> Save(SaveProfile profile)
+    {
+        if (child is not {HasExited: false}) throw new IOException();
+        using var response = await client.PostAsJsonAsync("api/settings", profile);
+        if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+            return "Settings changed elsewhere. Refresh to load the latest version before saving.";
+        if (response.StatusCode == System.Net.HttpStatusCode.BadRequest)
+            return "Check names and peer ID. Use distinct names and keep each ID with its own machine.";
+        response.EnsureSuccessStatusCode();
+        return null;
     }
 
     internal async Task<bool> Apply(object payload)

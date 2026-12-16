@@ -11,11 +11,17 @@ import { fileURLToPath } from 'node:url'
 import { createApp } from '../src/app.mjs'
 import { Catalog } from '../src/catalog.mjs'
 
+import { control, identity } from './enrollment.test.mjs'
+import { securePeer } from '../src/enrollment.mjs'
+
+const game=identity('Atlas-7'),stream=identity('Borealis_2')
 function pair(t) {
   const dir = mkdtempSync(join(tmpdir(),'twin-pair-'))
-  const a = createApp({machine:'GamePC',stateDir:join(dir,'game')})
+  const a = createApp({machine:'Atlas-7',peerMachine:'Borealis_2',stateDir:join(dir,'game')})
   const stateDir = join(dir,'stream')
-  const b = createApp({machine:'StreamingPC',stateDir})
+  const b = createApp({machine:'Borealis_2',peerMachine:'Atlas-7',stateDir})
+  a.enroll(game.member,stream.member,null)
+  b.enroll(stream.member,game.member,null)
   t.after(()=>{
     a.close()
     b.close()
@@ -23,10 +29,10 @@ function pair(t) {
   })
   return {a,b,stateDir}
 }
-function connect(a,b) {
+function connect(a,b,remote=stream) {
   const left = new PassThrough(), right = new PassThrough()
-  const first = a.attachPeer({input:right,output:left,intervalMs:150})
-  const second = b.attachPeer({input:left,output:right,intervalMs:150})
+  const first = a.attachPeer({input:right,output:left,intervalMs:150,credential:control(game,remote)})
+  const second = b.attachPeer({input:left,output:right,intervalMs:150,credential:control(remote,game)})
   return {left,right,first,second}
 }
 async function eventually(condition) {
@@ -45,39 +51,106 @@ const definition = {id:'custom.peer',title:'System details',description:'Inspect
 
 test('paired catalogs converge while only fresh remote health can be read',async t=>{
   const {a,b} = pair(t)
+  const profile=a.settings.current()
+  a.settings.save({revision:profile.revision,values:{...profile.values,localName:'Desk',peerName:'Studio',peerId:stream.member.machine}})
   const {first,second,left,right} = connect(a,b)
   await eventually(()=>first.status().connected && second.status().connected)
   const heart = await read(a,'remote.mcp.heart')
-  assert.equal(heart.machine,'StreamingPC')
+  assert.equal(heart.machine,'Borealis_2')
   assert.equal(heart.state,'SUSPECT')
   assert.equal(heart.incidentId,undefined)
-  assert.equal((await read(b,'remote.mcp.heart')).machine,'GamePC')
+  assert.equal((await read(b,'remote.mcp.heart')).machine,'Atlas-7')
   const info = await a.dispatch('capabilities.describe',{ref:'remote.mcp.heart'})
-  assert.equal(info.target,'StreamingPC')
+  assert.equal(info.target,'Borealis_2')
   assert.equal(info.ref,'remote.mcp.heart')
   assert.equal(info.readOnly,true)
   await assert.rejects(read(a,'remote.mcp.heart',{extra:'unused'}),{code:'INVALID_INPUT'})
   await assert.rejects(read(a,'remote.system.info'),{code:'PEER_CAPABILITY_UNAVAILABLE'})
   await assert.rejects(a.dispatch('capabilities.run',{ref:'remote.catalog.create',
-    args:definition,target:'StreamingPC',operationId:'forbidden'}),{code:'PEER_CAPABILITY_UNAVAILABLE'})
-  const row = await action(a,'GamePC','create',definition,'new')
+    args:definition,target:'Borealis_2',operationId:'forbidden'}),{code:'PEER_CAPABILITY_UNAVAILABLE'})
+  const row = await action(a,'Atlas-7','create',definition,'new')
   await eventually(async()=> (await list(b)).some(v=>v.revision===row.revision))
-  const disabled = await action(b,'StreamingPC','disable',{id:row.id,expectedRevision:row.revision},'off')
+  const disabled = await action(b,'Borealis_2','disable',{id:row.id,expectedRevision:row.revision},'off')
   await eventually(async()=> (await list(a)).some(v=>v.revision===disabled.revision))
   await assert.rejects(read(a,'host.'+definition.id),{code:'TOOL_DISABLED'})
   left.end()
   right.end()
   await eventually(()=>!first.status().connected && !second.status().connected)
   await assert.rejects(read(a,'remote.mcp.heart'),{code:'PEER_UNAVAILABLE'})
-  assert.equal((await read(a,'host.system.info')).machine,'GamePC')
+  assert.equal((await read(a,'host.system.info')).machine,'Atlas-7')
   assert.equal((await read(b,'host.mcp.heart')).evidence.internet,null)
+})
+
+for (const compact of [false,true]) test('public targets follow authenticated sessions across replacement, compact='+compact,async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'twin-targets-'))
+  const localOptions={machine:game.member.machine,stateDir:join(dir,'local'),compact}
+  const setup=createApp(localOptions)
+  const profile=setup.settings.current()
+  setup.settings.save({revision:profile.revision,values:{...profile.values,peerId:'WrongPeer'}})
+  setup.close()
+  const local=createApp(localOptions)
+  const replacement=identity('Cygnus')
+  const next=createApp({machine:replacement.member.machine,stateDir:join(dir,'next')})
+  const peerOptions={machine:stream.member.machine,stateDir:join(dir,'prior')}
+  const hinted=createApp({...peerOptions,peerMachine:'WrongHint'})
+  let paired
+  t.after(()=>{local.close();hinted.close();paired?.close();next.close();rmSync(dir,{recursive:true,force:true})})
+  const rpc=(app,method,params={})=>app.handle({jsonrpc:'2.0',method,params,id:1})
+  async function start(app) {
+    await rpc(app,'initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'QA',version:'1'}})
+    await app.handle({jsonrpc:'2.0',method:'notifications/initialized'})
+  }
+  async function targets(app,name) {
+    const {result}=await rpc(app,'tools/list')
+    return result.tools.find(tool=>tool.name==='capabilities.'+name).inputSchema.properties.target.enum
+  }
+  const write=compact?'define':'run'
+  function expectPeer(id) {
+    const profile=local.settings.current()
+    local.settings.save({revision:profile.revision,values:{...profile.values,peerId:id}})
+  }
+  const attachGame=peer=>local.attachPeer({input:new PassThrough(),output:new PassThrough(),credential:control(game,peer)})
+  const tryWrite=target=>rpc(local,'tools/call',{name:'capabilities.'+write,arguments:{
+    ref:'remote.catalog.create',operationId:'unchanged',target,...compact && {mode:'run'}
+  }})
+  await start(local)
+  await start(hinted)
+  assert.deepEqual(await targets(local,write),[game.member.machine])
+  assert.deepEqual(await targets(hinted,'run'),[stream.member.machine])
+  assert.equal((await tryWrite('WrongPeer')).error.code,-32602)
+  hinted.close()
+  paired=createApp(peerOptions)
+  local.enroll(game.member,stream.member,null)
+  paired.enroll(stream.member,game.member,null)
+  assert.throws(()=>attachGame(stream),{code:'PEER_MISMATCH'})
+  expectPeer(stream.member.machine)
+  const first=connect(local,paired)
+  await eventually(()=>first.first.status().connected)
+  expectPeer('EditedDuringSession')
+  assert.throws(()=>attachGame(stream),{code:'PEER_MISMATCH'})
+  assert.equal(first.first.status().connected,true)
+  assert.deepEqual(await targets(local,write),[game.member.machine,stream.member.machine])
+  assert.equal((await tryWrite(stream.member.machine)).result.structuredContent.code,'PEER_CAPABILITY_UNAVAILABLE')
+  local.enroll(game.member,replacement.member,stream.pin)
+  assert.deepEqual(await targets(local,write),[game.member.machine])
+  assert.equal((await tryWrite(stream.member.machine)).error.code,-32602)
+  next.enroll(replacement.member,game.member,null)
+  assert.throws(()=>attachGame(replacement),{code:'PEER_MISMATCH'})
+  expectPeer('')
+  const second=connect(local,next,replacement)
+  await eventually(()=>second.first.status().connected)
+  assert.deepEqual(await targets(local,write),[game.member.machine,replacement.member.machine])
+  assert.equal((await tryWrite(replacement.member.machine)).result.structuredContent.code,'PEER_CAPABILITY_UNAVAILABLE')
+  assert.equal((await tryWrite(stream.member.machine)).error.code,-32602)
+  second.first.close()
+  assert.deepEqual(await targets(local,write),[game.member.machine])
 })
 
 test('malformed complete histories do not change the local catalog',async t=>{
   const {a,b,stateDir} = pair(t)
   const rows = await list(b)
   const handlers = rows.map(r=>r.id)
-  const source = new Catalog(join(stateDir,'catalog.sqlite'),'StreamingPC',handlers)
+  const source = new Catalog(join(stateDir,'catalog.sqlite'),'Borealis_2',handlers)
   const original = source.exportChanges()
   source.close()
   const attacks = [
@@ -88,40 +161,79 @@ test('malformed complete histories do not change the local catalog',async t=>{
     null
   ]
   for (const attack of attacks) {
-    const db = new Catalog(':memory:','StreamingPC',handlers)
+    const db = new Catalog(':memory:','Borealis_2',handlers)
     if (attack) db.merge(original)
     db.put({...definition,inputSchema:rows.find(r=>r.id==='system.info').inputSchema})
     if (attack) attack(db)
     const snapshot = db.exportChanges()
     db.close()
     const toGame = new PassThrough(), toStream = new PassThrough()
-    const link = a.attachPeer({input:toGame,output:toStream,intervalMs:150})
-    const header = {v:1,from:'StreamingPC',to:'GamePC',digest:snapshot.digest}
+    const link = a.attachPeer({input:toGame,output:toStream,intervalMs:150,credential:control(game,stream)})
+    const header = {v:1,from:'Borealis_2',to:'Atlas-7',digest:snapshot.digest}
+    let authenticated
+    const enrollment={current:()=>({local:{...stream.member,pin:stream.pin},peer:{...game.member,pin:game.pin}})}
+    const sender=securePeer({input:toStream,output:toGame,credential:control(stream,game),enrollment,
+      begin:socket=>{authenticated=socket;return {status:()=>({}),close:()=>{}}}})
     try {
-      toGame.write(JSON.stringify({...header,kind:'heart',state:'SUSPECT'})+'\n')
+      await eventually(()=>authenticated)
+      authenticated.write(JSON.stringify({...header,kind:'heart',state:'SUSPECT'})+'\n')
       await eventually(()=>link.status().connected)
-      toGame.write(JSON.stringify({...header,kind:'catalog',changes:snapshot.changes,last:true})+'\n')
-      await eventually(()=>toGame.listenerCount('data')===0)
+      authenticated.write(JSON.stringify({...header,kind:'catalog',changes:snapshot.changes,last:true})+'\n')
+      await eventually(()=>!link.status().connected)
       assert.equal(link.status().connected,false)
       assert.deepEqual(await list(a),rows)
     } finally {
+      sender.close()
       link.close()
     }
   }
 })
 
+test('peer CLI exits on a malformed authenticated LINK frame while its caller keeps stdin open',async t=>{
+  const {stateDir}=pair(t)
+  const child=spawn(process.execPath,[fileURLToPath(new URL('../src/peer.mjs',import.meta.url)),
+    '--machine',stream.member.machine,'--peer',game.member.machine,'--state',stateDir],{stdio:['pipe','pipe','pipe','pipe']})
+  const stopped=once(child,'close')
+  child.stdio[3].end(JSON.stringify({...control(stream,game),pfx:stream.pfx.toString('base64')}))
+  const enrollment={current:()=>({local:{...game.member,pin:game.pin},peer:{...stream.member,pin:stream.pin}})}
+  let sent=false
+  const sender=securePeer({input:child.stdout,output:child.stdin,credential:control(game,stream),enrollment,
+    begin:socket=>{
+      let bytes=''
+      socket.on('data',chunk=>{
+        if (sent) return
+        bytes+=chunk.toString()
+        if (!bytes.includes('\n')) return
+        const frame=JSON.parse(bytes.split('\n',1)[0])
+        assert.equal(frame.kind,'heart')
+        socket.write(JSON.stringify({...frame,v:2,from:game.member.machine,to:stream.member.machine})+'\n')
+        sent=true
+      })
+      return {close:()=>{},status:()=>({})}
+    }})
+  try {
+    await eventually(()=>sent && child.exitCode!==null)
+    assert.equal((await stopped)[0],0)
+  } finally {
+    sender.close()
+    if (child.exitCode===null) child.kill()
+    await stopped
+  }
+})
+
 test('peer CLI exchanges real catalog updates without starting a network listener',async t=>{
   const {a,b,stateDir} = pair(t)
-  const saved = await action(a,'GamePC','create',definition,'save')
+  const saved = await action(a,'Atlas-7','create',definition,'save')
   const child = spawn(process.execPath,[fileURLToPath(new URL('../src/peer.mjs',import.meta.url)),
-    '--machine','StreamingPC','--state',stateDir],{stdio:['pipe','pipe','pipe']})
+    '--machine','Borealis_2','--peer','Atlas-7','--state',stateDir],{stdio:['pipe','pipe','pipe','pipe']})
+  child.stdio[3].end(JSON.stringify({...control(stream,game),pfx:stream.pfx.toString('base64')}))
   const stopped = once(child,'close')
   let diagnostics = ''
   child.stderr.on('data',chunk=>{ diagnostics+=chunk })
   try {
-    const link = a.attachPeer({input:child.stdout,output:child.stdin})
+    const link = a.attachPeer({input:child.stdout,output:child.stdin,credential:control(game,stream)})
     await eventually(async()=>link.status().connected && (await list(b)).some(v=>v.revision===saved.revision))
-    assert.equal((await read(a,'remote.mcp.heart')).machine,'StreamingPC')
+    assert.equal((await read(a,'remote.mcp.heart')).machine,'Borealis_2')
     link.close()
     child.stdin.end()
     await eventually(()=>child.exitCode!==null)

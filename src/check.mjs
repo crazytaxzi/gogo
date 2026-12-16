@@ -5,11 +5,13 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 
+import { validId } from './settings.mjs'
+
 function options() {
   const {values:{machine,state},tokens} = parseArgs({tokens:true,options:{
     machine:{type:'string'},state:{type:'string'}
   }})
-  if (tokens.length!==2 || !['GamePC','StreamingPC'].includes(machine) ||
+  if (tokens.length!==2 || !validId(machine) ||
       !state || !isAbsolute(state)) throw new Error('INVALID_CONFIG')
   return {machine,state}
 }
@@ -35,9 +37,10 @@ async function probe({machine,state}) {
         !response.result || response.result.isError) throw new Error(stage)
     return response.result
   }
+  let compact = false
   async function read(id,ref) {
     const result = await request(id,'tools/call',
-      {name:'capabilities.read',arguments:{ref}})
+      {name:compact?'capabilities.define':'capabilities.read',arguments:compact?{ref,mode:'read'}:{ref}})
     if (result.structuredContent?.machine!==machine) throw new Error(stage)
     return result.structuredContent
   }
@@ -51,7 +54,8 @@ async function probe({machine,state}) {
     stage = 'LIST_FAILED'
     const {tools} = await request(2,'tools/list',{})
     const names = new Set(tools.map(tool=>tool.name))
-    if (tools.length!==4 || !['search','describe','read','run'].every(name=>names.has('capabilities.'+name)))
+    compact = tools.length===2 && names.has('capabilities.define') && names.has('capabilities.search')
+    if (!compact && (tools.length!==4 || !['search','describe','read','run'].every(name=>names.has('capabilities.'+name))))
       throw new Error(stage)
     stage = 'SYSTEM_INFO_FAILED'
     const {platform,arch} = await read(3,'host.system.info')

@@ -9,7 +9,7 @@ import { Operations, resolveTarget } from '../src/operations.mjs';
 
 const runNode = promisify(execFile);
 const request = {
-  operationId: 'test-case-1', owner: 'one-owner', target: 'GamePC', tool: 'files.stage',
+  operationId: 'test-case-1', owner: 'one-owner', target: 'Atlas-7', tool: 'files.stage',
   revision: 'v1', args: { name: 'example', data: [{ a: 1, b: 2 }, false] }
 };
 const moduleURL = new URL('../src/operations.mjs', import.meta.url).href;
@@ -23,7 +23,7 @@ function fixture(t) {
   });
   const file = join(directory, 'ops.db');
   function open() {
-    const store = new Operations(file, 'GamePC');
+    const store = new Operations(file, 'Atlas-7');
     handles.push(store);
     return store;
   }
@@ -31,16 +31,16 @@ function fixture(t) {
 }
 
 test('positions resolve once, relative to the authenticated machine', () => {
-  for (const [machine, other] of [['GamePC', 'StreamingPC'], ['StreamingPC', 'GamePC']]) {
+  for (const [machine, other] of [['Atlas-7', 'Borealis_2'], ['Borealis_2', 'Atlas-7']]) {
     for (const [prefix, target] of [['host', machine], ['remote', other]]) {
-      assert.deepEqual(resolveTarget(machine, prefix + '.files.stage'), { target, id: 'files.stage' });
+      assert.deepEqual(resolveTarget(machine, prefix + '.files.stage', other), { target, id: 'files.stage' });
     }
   }
-  assert.throws(() => resolveTarget('Other', 'host.files.stage'), { code: 'INVALID_MACHINE' });
+  assert.throws(() => resolveTarget('bad/id', 'host.files.stage'), { code: 'INVALID_MACHINE' });
   for (const ref of ['host.remote.files.stage', 'remote.host.files.stage', 'remote.remote.a',
-    'host.host.a', 'GamePC.files.stage', 'files.stage', 'Host.files.stage', 'host.', 'host..x',
+    'host.host.a', 'Atlas-7.files.stage', 'files.stage', 'Host.files.stage', 'host.', 'host..x',
     'host.files.stage\n', 'remote.files.0', 'remote.Files.stage', null]) {
-    assert.throws(() => resolveTarget('GamePC', ref), { code: 'INVALID_REFERENCE' });
+    assert.throws(() => resolveTarget('Atlas-7', ref), { code: 'INVALID_REFERENCE' });
   }
 });
 
@@ -76,7 +76,7 @@ test('intent is durable before dispatch and canonical replay returns a detached 
   const reordered = { ...request, args: { data: [{ b: 2, a: 1 }, false], name: 'example' } };
   assert.deepEqual(await reopened.execute(reordered, assert.fail), receipt.result);
   assert.deepEqual(reopened.status(request.operationId), receipt);
-  assert.throws(() => new Operations(file, 'StreamingPC'), { code: 'TARGET_MISMATCH' });
+  assert.throws(() => new Operations(file, 'Borealis_2'), { code: 'TARGET_MISMATCH' });
 });
 
 test('conflicting owner, revision, tool or inputs fail even after completion', async t => {
@@ -93,7 +93,7 @@ test('invalid or misdirected requests never create claims or dispatch', async t 
   const store = fixture(t).open();
   let calls = 0;
   const callback = () => ++calls;
-  await assert.rejects(store.execute({ ...request, target: 'StreamingPC' }, callback), { code: 'TARGET_MISMATCH' });
+  await assert.rejects(store.execute({ ...request, target: 'Borealis_2' }, callback), { code: 'TARGET_MISMATCH' });
   const circular = {};
   circular.self = circular;
   for (const change of [{ target: 'host' }, { tool: 'remote.files.stage' }, { owner: '' }, { operationId: 'a\0b' },
@@ -110,7 +110,7 @@ test('a second process cannot claim an effect during dispatch or after completio
   const store = open();
   const contender = () => runNode(process.execPath, ['--input-type=module', '-e', `
     import { Operations } from '${moduleURL}';
-    const ledger = new Operations(process.argv[1], 'GamePC');
+    const ledger = new Operations(process.argv[1], 'Atlas-7');
     try {
       const result = await ledger.execute(JSON.parse(process.argv[2]), () => process.exit(7));
       console.log(result);
@@ -158,7 +158,7 @@ test('process exit after effect leaves a durable uncertain claim', async t => {
   await assert.rejects(runNode(process.execPath, ['--input-type=module', '-e', `
     import { Operations } from '${moduleURL}';
     import { writeFileSync } from 'node:fs';
-    const store = new Operations(process.argv[1], 'GamePC');
+    const store = new Operations(process.argv[1], 'Atlas-7');
     await store.execute(JSON.parse(process.argv[2]), () => {
       writeFileSync(process.argv[3], 'committed');
       process.exit(17);
@@ -185,7 +185,7 @@ test('replay authenticates the original request without relying on the current c
   assert.deepEqual(next.replay({ ...lookup, args: { data: [{ b: 2, a: 1 }, false], name: 'example' } }),
     { result: { value: null } });
   assert.equal(next.status(request.operationId).revision, revision);
-  assert.throws(() => next.replay({ ...lookup, target: 'StreamingPC' }), { code: 'TARGET_MISMATCH' });
+  assert.throws(() => next.replay({ ...lookup, target: 'Borealis_2' }), { code: 'TARGET_MISMATCH' });
   for (const change of [{ owner: 'someone' }, { tool: 'file.commit' }, { args: { name: 'example' } }]) {
     assert.throws(() => next.replay({ ...lookup, ...change }), { code: 'OPERATION_CONFLICT' });
   }
@@ -240,7 +240,7 @@ test('a witness can compute the same canonical digest before a claim exists', as
     { tool: 'file.apply' }, { args: { name: 'example' } }]) {
     assert.notEqual(store.digest({ ...request, ...change }), digest);
   }
-  assert.throws(() => store.digest({ ...request, target: 'StreamingPC' }), { code: 'TARGET_MISMATCH' });
+  assert.throws(() => store.digest({ ...request, target: 'Borealis_2' }), { code: 'TARGET_MISMATCH' });
   let observed;
   const pending = store.execute(request, () => {
     observed = store.status(request.operationId).digest;

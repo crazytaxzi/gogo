@@ -2,8 +2,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { randomUUID } from 'node:crypto'
 
 const fields = ['service', 'internet', 'peer']
-const prompt = 'mcp.internet_lost'
-const report = 'mcp.recovery_report'
+const report = 'incident_report'
 const closureChecks = 3
 
 function fail(code) {
@@ -27,11 +26,13 @@ function classify({ evidence, held, requested, incidentId }) {
   return 'SUSPECT'
 }
 
+import { validId } from './settings.mjs'
+
 export class Incidents {
   #db
 
   constructor(file, machine) {
-    if (!['GamePC', 'StreamingPC'].includes(machine) || typeof file !== 'string' || !file)
+    if (!validId(machine) || typeof file !== 'string' || !file)
       fail('INVALID_INPUT')
     this.#db = new DatabaseSync(file)
     try {
@@ -68,8 +69,14 @@ export class Incidents {
   }
 
   pending() {
-    return this.#db.prepare('SELECT data FROM outbox WHERE obsolete=0 ORDER BY seq').all()
-      .map(row => JSON.parse(row.data))
+    // Earlier journals can contain requests alongside reports. Only reports have a result.
+    return this.#db.prepare("SELECT data FROM outbox WHERE obsolete=0 AND json_type(data,'$.result')='text' ORDER BY seq")
+      .all().map(row => ({ ...JSON.parse(row.data), type: report }))
+  }
+
+  latestIncident() {
+    return this.#db.prepare('SELECT incident FROM journal WHERE incident IS NOT NULL ORDER BY seq DESC LIMIT 1')
+      .get()?.incident
   }
 
   timeline(incidentId) {
@@ -131,27 +138,22 @@ export class Incidents {
     const closed = state.healthyChecks >= closureChecks
     if (closed) Object.assign(state, { incidentId: null, held: false, requested: false, healthyChecks: 0 })
     const next = classify(state)
+    let result
     // Keep a pending decision valid through repeated identical observations.
     if (changed || state.state !== next) {
       state.state = next
       state.revision++
       if (incidentId) {
-        this.#db.prepare('UPDATE outbox SET obsolete=1 WHERE incident=? AND type=? AND obsolete=0')
-          .run(incidentId, prompt)
-        const question = next === 'AWAITING_OPERATOR'
-        const type = question ? prompt : report
-        const details = question
-          ? { title: machine + ' MCP no ISP', question: 'Have you got this covered?' }
-          : { result: closed ? (held ? 'OPERATOR HANDLED' : 'RESTORED') : 'PARTIAL' }
-        const event = {
-          eventId: randomUUID(), type, machine, incidentId, revision: state.revision, createdAt: at,
-          state: next, evidence: state.evidence, observedAt: state.observedAt, ...details
+        result = closed ? (held ? 'OPERATOR HANDLED' : 'RESTORED') : 'PARTIAL'
+        const record = {
+          eventId: randomUUID(), type: report, machine, incidentId, revision: state.revision, createdAt: at,
+          state: next, evidence: state.evidence, observedAt: state.observedAt, result
         }
         this.#db.prepare('INSERT INTO outbox(incident,type,data) VALUES(?,?,?)')
-          .run(incidentId, type, JSON.stringify(event))
+          .run(incidentId, report, JSON.stringify(record))
       }
     }
-    const entry = { ...state, incidentId, at, decision, previousRevision: revision, closed }
+    const entry = { ...state, incidentId, at, decision, previousRevision: revision, closed, result }
     this.#db.prepare('INSERT INTO journal(incident,revision,decision,data) VALUES(?,?,?,?)')
       .run(incidentId, revision, decision, JSON.stringify(entry))
   }

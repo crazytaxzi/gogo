@@ -18,8 +18,9 @@ function Start-Foreground($machine,$directory,[switch]$Compact){
     $start.FileName=$Executable
     $start.WorkingDirectory=$cwd
     $start.UseShellExecute=$false
+    $start.CreateNoWindow=$true
     $start.RedirectStandardInput=$start.RedirectStandardOutput=$start.RedirectStandardError=$true
-    $start.Arguments="--foreground --machine $machine --state ""$directory"" --pipe $pipe"
+    $start.Arguments="--foreground --service-name Twin.QA --machine $machine --state ""$directory"" --pipe $pipe"
     if($Compact){$start.Arguments+=' --compact'}
     $start.EnvironmentVariables['PATH']=''
     $start.EnvironmentVariables['NODE_OPTIONS']='--invalid-test-flag'
@@ -68,7 +69,7 @@ function Test-Stream([bool]$compact,[bool]$stop){
         $writer=[IO.StreamWriter]::new($client,$utf8)
         $writer.AutoFlush=$true
         $hello=Invoke-Request 1 'initialize' @{protocolVersion='2025-11-25';capabilities=@{};clientInfo=@{name='test';version='1'}}
-        if($hello.serverInfo.name -cne 'Twin GamePC'){throw 'Wrong identity'}
+        if($hello.serverInfo.name -cne 'Twin Atlas-7'){throw 'Wrong identity'}
         Invoke-Request $null 'notifications/initialized' @{}
         $names=(Invoke-Request 2 'tools/list' @{}).tools.name
         $arguments=@{ref='host.system.info'}
@@ -82,7 +83,7 @@ function Test-Stream([bool]$compact,[bool]$stop){
         }
         if($names.Count -ne $count -or $names -cnotcontains $tool){throw 'Wrong tools'}
         $info=Invoke-Request 3 'tools/call' @{name=$tool;arguments=$arguments}
-        if($info.structuredContent.machine -cne 'GamePC'){throw 'Wrong system info'}
+        if($info.structuredContent.machine -cne 'Atlas-7'){throw 'Wrong system info'}
         if($stop){
             $process.StandardInput.Close()
             if(!$process.WaitForExit(8500) -or $process.ExitCode -ne 0){throw 'Active stop failed'}
@@ -124,9 +125,15 @@ const BindingFlags fields = BindingFlags.NonPublic | BindingFlags.Instance;
 var field = service.GetField("host", fields);
 var stop = service.GetMethod("OnStop", fields);
 var shutdown = service.GetMethod("OnShutdown", fields);
+var serviceId = "Twin.QA." + Guid.NewGuid().ToString("N");
+var options = new[] { "--machine", "Atlas-7", "--state", args[1], "--pipe", "ShutdownFixture", "--service-name", serviceId };
+var settingsType = assembly.GetType("Sentionce.Service.Settings", true);
+var settings = settingsType.GetMethod("Parse").Invoke(null, new object[] {options});
 void Verify(Task completion, int code)
 {
-    using var instance = (IDisposable)Activator.CreateInstance(service, new object[] {null});
+    using var instance = (IDisposable)Activator.CreateInstance(service, new object[] {settings});
+    if ((string)service.GetProperty("ServiceName").GetValue(instance) != serviceId)
+        throw new Exception("Service name did not match parsed settings");
     var host = RuntimeHelpers.GetUninitializedObject(broker);
     // No native pipe handle, subprocess, or listener.
     var pipe = (NamedPipeServerStream)RuntimeHelpers.GetUninitializedObject(typeof(NamedPipeServerStream));
@@ -152,7 +159,8 @@ Verify(new TaskCompletionSource().Task, 1053);
     $start=New-Object Diagnostics.ProcessStartInfo
     $start.FileName=$harness
     $start.UseShellExecute=$false
-    $start.Arguments='"'+$Executable+'"'
+    $start.CreateNoWindow=$true
+    $start.Arguments='"'+$Executable+'" "'+$state+'"'
     $test=[Diagnostics.Process]::Start($start)
     try {
         if(!$test.WaitForExit(12000) -or $test.ExitCode -ne 0){throw 'Shutdown callback test failed'}
@@ -178,23 +186,29 @@ try {
         # Only this invocation's disposable build can be changed.
         $module=Join-Path (Split-Path $Executable -Parent) 'src\peer.mjs'
         Move-Item -LiteralPath $module -Destination "$module.hidden"
-        try { Test-Rejected GamePC $state 'MISSING_PAYLOAD' }
+        try { Test-Rejected Atlas-7 $state 'MISSING_PAYLOAD' }
         finally { Move-Item -LiteralPath "$module.hidden" -Destination $module }
     }
     $Executable=(Get-Item -LiteralPath $Executable).FullName
     Write-Output "Executable $Executable"
     if($ExpectElevationRefusal){
-        Test-Rejected GamePC $state 'UNSAFE_IDENTITY'
+        Test-Rejected Atlas-7 $state 'UNSAFE_IDENTITY'
         if(Get-ChildItem -LiteralPath $state -Force){throw 'Elevated preflight wrote state'}
         return
     }
-    Test-Rejected GamePC "$state-missing" 'INVALID_CONFIG'
+    Test-Rejected Atlas-7 "$state-missing" 'INVALID_CONFIG'
     foreach($compact in @($false,$true)){
-        $process=Start-Foreground GamePC $state -Compact:$compact
+        $process=Start-Foreground Atlas-7 $state -Compact:$compact
         try {
-            $ready=Read-BoundedLine $process.StandardOutput
+            try { $ready=Read-BoundedLine $process.StandardOutput }
+            catch {
+                if(!$process.WaitForExit(1500)){throw}
+                $code=$process.StandardError.ReadToEnd().Trim()
+                if($code -cnotmatch '^[A-Z_]{2,64}$'){$code='UNKNOWN'}
+                throw "Broker startup failed ($code, exit $($process.ExitCode))"
+            }
             if($ready -cne "READY $pipe"){throw "Unexpected greeting $ready"}
-            Test-Rejected GamePC $state 'PIPE_UNAVAILABLE'
+            Test-Rejected Atlas-7 $state 'PIPE_UNAVAILABLE'
             Test-Stream $compact $false
             Test-Stream $compact (!$compact)
             if($compact){
@@ -203,7 +217,7 @@ try {
             }
         } finally { Stop-TestProcess $process }
     }
-    Test-Rejected StreamingPC $state 'PREFLIGHT_FAILED'
+    Test-Rejected Borealis_2 $state 'PREFLIGHT_FAILED'
     if(Get-ChildItem -LiteralPath $cwd -Force){throw 'Unexpected working directory files'}
     Write-Output 'PASS service foreground lifecycle'
 } finally {

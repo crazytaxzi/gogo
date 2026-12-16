@@ -3,7 +3,7 @@
 Start with the [architecture](docs/ARCHITECTURE.md) and [verification guide](docs/TESTING.md). Keep each change focused. Include a regression test for a defect, update affected examples, and identify any unverified Windows or two-host behavior.
 
 1. Work from the public `main` branch in a separate development checkout.
-2. Run `node --test` and the relevant native checks. Use disposable state, test files and local peers. Do not connect personal accounts.
+2. Run the [explicit core test suite](docs/TESTING.md#core) and the relevant native checks. Use disposable state, test files and local peers. Do not connect personal accounts.
 3. Check `git status --short`, `git diff --cached --check` and the full staged diff. Review all commits in the proposed change for secrets, personal information and generated files.
 4. Describe expected and observed behavior, runtime versions, test counts, skips and remaining limitations in the pull request. Replace private paths and identifiers with synthetic examples.
 

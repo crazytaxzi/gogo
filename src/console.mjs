@@ -64,7 +64,6 @@ const activityLimit = 100
 function operator(machine,dispatch,incidents) {
   const read = (ref,args={})=>dispatch('capabilities.read',{ref,args})
   const recent = new Map()
-  let lastIncident
   async function status() {
     const tools = []
     let offset = 0
@@ -76,10 +75,11 @@ function operator(machine,dispatch,incidents) {
       offset = page.nextOffset
     } while (offset!==null)
     const heart = await read('host.mcp.heart')
-    lastIncident = heart.incidentId ?? lastIncident
+    const lastIncident = heart.incidentId ?? incidents.latestIncident()
     const timeline = lastIncident ? incidents.timeline(lastIncident).slice(-activityLimit).reverse() : []
-    const activity = timeline.map(({at,decision,state,closed})=>({
-      at,action:decisions.get(decision) ?? (closed ? 'Incident closed' : 'Observation'),detail:state
+    const activity = timeline.map(({at,decision,state,closed,result})=>({
+      at,action:decisions.get(decision) ?? (closed ? 'Incident closed' : 'Observation'),
+      detail:closed ? (result ?? state) : state
     }))
     activity.push(...Array.from(recent.values()).reverse())
     activity.sort((a,b)=>Date.parse(b.at)-Date.parse(a.at))
@@ -113,7 +113,7 @@ export async function startConsole(options) {
   const {machine,stateDir} = options
   const token = randomBytes(32).toString('base64url')
   const auth = Buffer.from('Bearer '+token)
-  const app = createApp({machine,stateDir})
+  const app = createApp({machine,stateDir,compact:false})
   let incidents, host
   const server = createServer({requestTimeout:10000,headersTimeout:5000},async(req,res)=>{
     try {
@@ -126,7 +126,7 @@ export async function startConsole(options) {
         res.writeHead(200,{...headers,'Content-Type':type+'; charset=utf-8'})
         return res.end(content)
       }
-      check(req.url==='/api/status' || req.url==='/api/action','NOT_FOUND')
+      check(req.url==='/api/settings' || req.url==='/api/status' || req.url==='/api/action','NOT_FOUND')
       check(req.method==='POST','METHOD_NOT_ALLOWED')
       check(single(req,'origin')==='http://'+host,'FORBIDDEN')
       const credentials = Buffer.from(single(req,'authorization'))
@@ -134,7 +134,9 @@ export async function startConsole(options) {
       const data = await body(req)
       if (req.url==='/api/status') {
         check(!Object.keys(data).length)
-        json(res,200,await api.status())
+        json(res,200,{...await api.status(),settings:app.settings.current()})
+      } else if (req.url==='/api/settings') {
+        json(res,200,app.settings.save(data))
       } else json(res,200,await api.act(data))
     } catch (error) {
       if (!req.complete) { res.setHeader('Connection','close'); req.resume() }

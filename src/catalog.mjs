@@ -92,12 +92,14 @@ function manifestLine({enabled,deleted,conflict,...fields}) {
   return JSON.stringify(fields)
 }
 
+import { validId } from './settings.mjs'
+
 export class Catalog {
   #db
   #handlers
 
   constructor(file, machine, handlers) {
-    check(['GamePC','StreamingPC'].includes(machine), 'INVALID_MACHINE')
+    check(validId(machine), 'INVALID_MACHINE')
     check(text(file,4096), 'INVALID_FILE')
     check(dense(handlers) && handlers.every(h => text(h,160)), 'INVALID_HANDLERS')
     this.#handlers = new Set(handlers)

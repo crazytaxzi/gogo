@@ -24,7 +24,7 @@ function stores(t) {
     handles.push(db)
     return db
   }
-  return { a:open('GamePC'), b:open('StreamingPC'), open, file:path('GamePC') }
+  return { a:open('Atlas-7'), b:open('Borealis_2'), open, file:path('Atlas-7') }
 }
 const send = (a,b) => b.merge(JSON.parse(JSON.stringify(a.exportChanges())))
 const rejects = (fn,code) => assert.throws(fn, {code})
@@ -50,7 +50,7 @@ test('durable WAL, revision checks, rebuildable FTS5, ranked enabled results', t
   assert.equal(raw.prepare('PRAGMA journal_mode').get().journal_mode,'wal')
   assert.ok(raw.prepare("SELECT 1 FROM sqlite_master WHERE sql LIKE '%USING fts5%'").get())
   raw.close()
-  const reopened = open('GamePC')
+  const reopened = open('Atlas-7')
   assert.deepEqual(reopened.get(tool.id),edited)
   const enabled = reopened.setEnabled(tool.id,true,edited.revision)
   reopened.rebuildIndex()
@@ -98,7 +98,7 @@ test('concurrent edits stay quarantined through restart and until explicit resol
   rejects(() => a.resolve(tool.id,seed.revision,tool),'STALE_REVISION')
   rejects(() => b.resolve(tool.id,conflict.revision,other),'INVALID_DEFINITION')
   b.close()
-  const restored = open('StreamingPC')
+  const restored = open('Borealis_2')
   assert.deepEqual(restored.get(tool.id),conflict)
   const result = restored.resolve(tool.id,conflict.revision,tool)
   assert.equal(result.conflict,false)
@@ -136,7 +136,7 @@ test('deletion blocks stale replay and quarantines a concurrent offline edit', t
   const deleted = b.resolve(tool.id,collision.revision,null)
   send(b,a)
   a.close()
-  const recovered = open('GamePC')
+  const recovered = open('Atlas-7')
   recovered.merge(edit)
   recovered.merge(before)
   assert.deepEqual(recovered.get(tool.id),deleted)
@@ -158,7 +158,7 @@ test('branch inspection exposes both choices and only a current conflict token c
   const expected = [removal,edit].sort((x,y) => x.revision.localeCompare(y.revision))
   assert.deepEqual(a.branches(tool.id),expected)
   b.close()
-  const restored = open('StreamingPC')
+  const restored = open('Borealis_2')
   const branches = restored.branches(tool.id)
   assert.deepEqual(branches,expected)
   const {revision,enabled,deleted,conflict,...definition} = branches.find(row => !row.deleted)
@@ -190,7 +190,7 @@ test('choosing the disabled branch keeps it disabled across sync, replay and res
   send(b,a)
   a.merge(stale)
   a.close()
-  const restored = open('GamePC')
+  const restored = open('Atlas-7')
   send(restored,b)
   assert.deepEqual(restored.exportChanges(),b.exportChanges())
   for (const db of [restored,b]) {
@@ -223,7 +223,7 @@ test('bad or incomplete exchange never commits a valid prefix', t => {
 
 test('strict input and handler allowlist, safe literal FTS syntax', t => {
   const {a} = stores(t)
-  rejects(() => new Catalog(':memory:','unknown',handlers),'INVALID_MACHINE')
+  rejects(() => new Catalog(':memory:','bad/id',handlers),'INVALID_MACHINE')
   for (const bad of [null, {...tool,handler:'exec'}, {...tool,extra:true}, {...tool,title:''}, {...tool,id:'Bad.id'},
       {...tool,id:'x..y'}, {...tool,id:'x.2y'}, {...tool,tags:['']}, {...tool,inputSchema:[]},
       {...tool,inputSchema:{type:'not-a-type'}}, {...tool,inputSchema:{nested:Infinity}}]) {

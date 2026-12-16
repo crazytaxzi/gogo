@@ -21,7 +21,7 @@ function connect() {
     const data = await response.json()
     if (!response.ok) {
       if (response.status === 401 || data.error === 'FORBIDDEN') throw Error('Open the latest local Control Center link.')
-      throw Error(data.error || 'Request failed')
+      throw Object.assign(Error(data.error || 'Request failed'), { code: data.error })
     }
     return data
   }
@@ -54,23 +54,49 @@ function icon(name) {
 }
 
 function age(iso) {
-  if (!iso) return 'No observation'
-  const seconds = Math.floor((Date.now() - Date.parse(iso)) / 1000)
-  if (seconds < -2) return 'Check clock'
+  const observed = Date.parse(iso)
+  if (!Number.isFinite(observed)) return 'No observation'
+  const elapsed = (Date.now() - observed) / 1000
+  const seconds = Math.floor(elapsed)
+  if (elapsed < -2) return 'Check clock'
   if (seconds < 60) return Math.max(0, seconds) + 's ago'
   if (seconds < 3600) return Math.floor(seconds / 60) + 'm ago'
-  return Math.floor(seconds / 3600) + 'h ago'
+  if (seconds < 86400) return Math.floor(seconds / 3600) + 'h ago'
+  return Math.floor(seconds / 86400) + 'd ago'
 }
 
-function renderOverview({ machine, heart, tools, memory, updatedAt, uptimeSeconds }) {
-  const game = machine === 'GamePC'
+function placement({ localName, peerName, localSide }) {
+  return localSide === 'left' ? [localName, peerName] : [peerName, localName]
+}
+
+function renderAges({ settings, heart, updatedAt }) {
+  const { localSide } = settings.values
+  $(localSide + 'Age').textContent = 'Snapshot ' + age(updatedAt)
+  $('observed').textContent = 'Last service observation · ' + age(heart.observedAt)
+  $('observed').title = heart.observedAt ?? ''
+}
+
+function renderOverview(status) {
+  const { heart, tools, memory, uptimeSeconds, settings } = status
+  const { localName, localSide, serverTitle } = settings.values
+  const [left, right] = placement(settings.values)
+  $('brandTitle').textContent = serverTitle
+  document.title = serverTitle + ' / Control Center / ' + localName
+  $('localLabel').textContent = localName
+  $('localLabel').className = localSide
+  $('localLabel').title = status.machine
+  $('leftName').textContent = $('leftHealth').textContent = left
+  $('rightName').textContent = $('rightHealth').textContent = right
+  const localLeft = localSide === 'left'
   const { service, internet, peer } = heart.evidence
   const count = tools.filter(tool => tool.enabled && !tool.conflict).length
   const ram = Math.round(100 * (1 - memory.availableBytes / memory.totalBytes))
-  for (const [pc, local] of [['game', game], ['stream', !game]]) {
-    $(pc + 'Status').textContent = local ? 'Local  ·  RAM ' + ram + '%' : 'Peer status unknown'
-    $(pc + 'Age').textContent = local ? 'Updated ' + age(updatedAt) : 'No snapshot'
+  for (const side of ['left', 'right']) {
+    const local = side === localSide
+    $(side + 'Status').textContent = local ? 'Local · RAM ' + ram + '%' : 'Peer status unknown'
+    if (!local) $(side + 'Age').textContent = 'No snapshot'
   }
+  renderAges(status)
   $('linkStatus').textContent = peer === null ? 'Peer link unknown' : peer ? 'Peer observed' : 'Peer unreachable'
   $('line').className = peer === true ? 'linked' : ''
   $('toolCount').textContent = count + ' of ' + tools.length + ' tools enabled'
@@ -90,18 +116,91 @@ function renderOverview({ machine, heart, tools, memory, updatedAt, uptimeSecond
     const unknown = element('td', 'Unknown', 'unknown')
     const cell = element('td', other ?? (value === null ? 'Unknown' : value ? good : bad),
       other ? 'neutral' : value === null ? 'unknown' : value ? 'good' : 'bad')
-    row.append(label, game ? cell : unknown, game ? unknown : cell)
+    row.append(label, localLeft ? cell : unknown, localLeft ? unknown : cell)
     $('health').append(row)
   }
-  $('observed').textContent = machine + '  ·  Last service observation  ·  ' +
-    (heart.observedAt ? heart.observedAt.replace('T', ' ').slice(0, 19) + ' UTC' : 'None recorded')
 }
 
 function start() {
   const request = connect()
   let snapshot
   let busy = false
-  const nav = { Overview: $('homeNav'), Toolbox: $('toolsNav'), Activity: $('activityNav') }
+  let editingRevision
+  const form = $('preferences')
+  const fields = ['localName', 'peerName', 'peerId', 'serverTitle', 'localSide', 'searchLimit']
+  const nav = { Overview: $('homeNav'), Toolbox: $('toolsNav'), Activity: $('activityNav'), Settings: $('settingsNav') }
+
+  function writeDraft(profile) {
+    for (const key of fields) $(key).value = profile[key]
+    $('compactMode').checked = profile.compact
+    preview()
+  }
+
+  function draft() {
+    const values = Object.fromEntries(fields.map(key => [key, $(key).value]))
+    return { ...values, version: 1, peerId: values.peerId.trim(),
+      searchLimit: $('searchLimit').valueAsNumber, compact: $('compactMode').checked }
+  }
+
+  function settingsMessage(message, focus = false) {
+    $('settingsMessage').textContent = message
+    if (focus) $('settingsMessage').focus()
+  }
+
+  function loadSettings() {
+    editingRevision = snapshot.settings.revision
+    writeDraft(snapshot.settings.values)
+    updateEditor()
+  }
+
+  function updateEditor() {
+    $('routingId').textContent = snapshot.machine
+    const stale = editingRevision !== snapshot.settings.revision
+    $('saveSettings').disabled = busy || stale
+    $('restoreSettings').disabled = busy || stale || !snapshot.settings.previous
+    $('cancelSettings').disabled = busy
+    if (stale) settingsMessage('Settings changed elsewhere. Cancel edits to load the latest saved values before saving again.')
+  }
+
+  function preview() {
+    const values = draft()
+    const names = placement(values)
+    $('previewTitle').textContent = values.serverTitle.trim() || 'Server title required'
+    $('previewLeft').textContent = names[0].trim() || 'Display name required'
+    $('previewRight').textContent = names[1].trim() || 'Display name required'
+    $('previewConnection').textContent = (values.compact ? 'Compact MCP interface' : 'Standard MCP interface') +
+      ' · ' + (Number.isInteger(values.searchLimit) ? values.searchLimit + ' default search results' : 'Search limit required') +
+      ' · Expected peer ID ' + (values.peerId || 'unset')
+  }
+
+  function showPreview(open) {
+    $('settingsPreview').hidden = !open
+    $('previewSettings').setAttribute('aria-expanded', String(open))
+    if (open) preview()
+  }
+
+  async function saveSettings(event) {
+    event.preventDefault()
+    if (busy || !snapshot || editingRevision !== snapshot.settings.revision) return
+    busy = true
+    updateEditor()
+    let message
+    try {
+      await request('/api/settings', { revision: editingRevision, values: draft() })
+      editingRevision = undefined
+      message = 'Settings saved. Names and layout updated. Restart the MCP connection to use the new defaults.'
+    } catch (error) {
+      message = error.code === 'STALE_REVISION' ? 'Settings changed elsewhere. Refresh and cancel edits to load the latest saved values.' :
+        error.code === 'INVALID_INPUT' ? 'Check for empty, duplicate or invalid names, a valid expected peer ID and a search limit from 1 to 50.' :
+          'Save unconfirmed. Refresh to check the saved revision. ' + error.message
+    } finally {
+      busy = false
+    }
+    await refresh()
+    if (snapshot && editingRevision !== snapshot.settings.revision) $('settingsMessage').focus()
+    else if (snapshot) settingsMessage(message, true)
+    else $('notice').focus()
+  }
 
   function page(name) {
     for (const [key, button] of Object.entries(nav)) {
@@ -111,16 +210,18 @@ function start() {
     $('title').textContent = name
     $('overview').hidden = name !== 'Overview'
     $('tools').hidden = name !== 'Toolbox'
-    $('events').hidden = name === 'Toolbox'
+    $('settings').hidden = name !== 'Settings'
+    $('events').hidden = name !== 'Overview' && name !== 'Activity'
     $('eventsTitle').textContent = name === 'Overview' ? 'Recent activity' : 'Activity log'
     $('viewAll').hidden = name !== 'Overview'
     if (snapshot) activity()
   }
 
   function activity() {
-    const { activity, machine } = snapshot
+    const { activity, machine, settings } = snapshot
+    const { localName, localSide } = settings.values
     const recent = !$('overview').hidden
-    const entries = activity.filter(e => matches($('query').value, e.action, e.detail, e.at, machine))
+    const entries = activity.filter(e => matches($('query').value, e.action, e.detail, e.at, machine, localName))
     const log = $('log')
     log.replaceChildren()
     for (const { at, action, detail } of entries.slice(0, recent ? 3 : entries.length)) {
@@ -128,7 +229,7 @@ function start() {
       const time = element('time', (recent ? at.slice(11,19) : at.slice(0,19).replace('T',' ')) + ' UTC')
       time.dateTime = at
       time.title = at
-      row.append(time, element('strong', machine, machine === 'GamePC' ? 'game' : 'stream'),
+      row.append(time, element('strong', localName, localSide),
         element('span', [action, detail].filter(Boolean).join(' · ')))
       log.append(row)
     }
@@ -136,9 +237,9 @@ function start() {
   }
 
   function catalog() {
-    const { machine, tools } = snapshot
+    const { tools, settings } = snapshot
     const list = $('catalog')
-    $('toolsTitle').textContent = machine + ' tools'
+    $('toolsTitle').textContent = settings.values.localName + ' tools'
     list.replaceChildren()
     for (const { title, description, id, enabled, revision, conflict } of tools) {
       if (!matches($('search').value, title, id, description)) continue
@@ -161,12 +262,12 @@ function start() {
   }
 
   function incident(previousId) {
-    const { heart, machine } = snapshot
+    const { heart, settings } = snapshot
     const { revision, incidentId, state, held, requested, evidence } = heart
     $('incident').hidden = !incidentId
     if (incidentId !== previousId) showDetails(false)
     if (!incidentId) return
-    $('warning').textContent = machine + ' · ' + state.toLowerCase().replaceAll('_', ' ')
+    $('warning').textContent = settings.values.localName + ' · ' + state.toLowerCase().replaceAll('_', ' ')
     const down = Object.entries(evidence).filter(([,v]) => v === false).map(([key]) => key)
     $('summary').textContent = held ? 'Operator hold active.' : requested ? 'Assistance requested.' :
       down.length ? 'Unavailable · ' + down.join(', ') : 'Waiting for healthy observations.'
@@ -204,6 +305,7 @@ function start() {
       snapshot = await request('/api/status', {})
       const tool = document.activeElement.dataset.tool
       renderOverview(snapshot)
+      if (editingRevision === undefined) loadSettings()
       incident(previousId)
       catalog()
       activity()
@@ -216,11 +318,24 @@ function start() {
       $('notice').textContent = result + ' Local status unavailable. ' + err.message
     } finally {
       busy = false
+      if (snapshot) updateEditor()
       $('refresh').removeAttribute('aria-busy')
     }
   }
 
   for (const [name, button] of Object.entries(nav)) button.onclick = () => page(name)
+  form.onsubmit = saveSettings
+  form.oninput = preview
+  $('previewSettings').onclick = () => showPreview($('settingsPreview').hidden)
+  $('cancelSettings').onclick = () => {
+    loadSettings()
+    showPreview(false)
+    settingsMessage('Draft discarded. Showing saved values.')
+  }
+  $('restoreSettings').onclick = () => {
+    writeDraft(snapshot.settings.previous)
+    settingsMessage('Previous values loaded for review. Save to restore them.')
+  }
   $('viewAll').onclick = () => page('Activity')
   $('openTools').onclick = () => page('Toolbox')
   $('menu').onclick = () => {
@@ -241,7 +356,7 @@ function start() {
   $('expand').onclick = () => showDetails($('details').hidden)
   $('refresh').onclick = () => refresh()
   setInterval(() => {
-    if (snapshot) $(snapshot.machine === 'GamePC' ? 'gameAge' : 'streamAge').textContent = 'Updated ' + age(snapshot.updatedAt)
+    if (snapshot) renderAges(snapshot)
   }, 1000)
   refresh()
 }

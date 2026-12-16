@@ -26,6 +26,9 @@ static class Worker
         if (settings.Compact && !probe) start.ArgumentList.Add("--compact");
         start.Environment.Remove("NODE_OPTIONS");
         start.Environment.Remove("NODE_PATH");
+        start.Environment.Remove("TWIN_SESSION_CHANNEL");
+        if (!probe && settings.StatusChannel != null)
+            start.Environment["TWIN_SESSION_CHANNEL"] = settings.StatusChannel;
         return Process.Start(start) ?? throw new HostFailure("LAUNCH_FAILED");
     }
 

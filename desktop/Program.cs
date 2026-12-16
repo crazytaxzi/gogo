@@ -13,7 +13,8 @@ internal static class Program
 #if TWIN_QA
         if (args is ["--self-test"]) return Center.RunSmoke();
 #endif
-        if (args is not ["--machine", "GamePC" or "StreamingPC", "--state", _] ||
+        if (args is not ["--machine", _, "--state", _] ||
+            !System.Text.RegularExpressions.Regex.IsMatch(args[1], @"\A(?!(?i:host|remote)\z)[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\z") ||
             !Path.IsPathFullyQualified(args[3])) return 2;
 
         var machine = args[1];

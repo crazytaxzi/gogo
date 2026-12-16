@@ -51,7 +51,7 @@ function client(url) {
   return {send,authorization,status:()=>post('/api/status',{}),action:body=>post('/api/action',body)}
 }
 
-async function fixture(t,machine='GamePC') {
+async function fixture(t,machine='Atlas-7') {
   const {stateDir,cleanup} = temporaryState(t)
   const host = await startConsole({machine,stateDir})
   cleanup(host.close)
@@ -60,8 +60,8 @@ async function fixture(t,machine='GamePC') {
 
 test('reject extra host configuration and relative state paths',async t=>{
   const {stateDir} = temporaryState(t)
-  await assert.rejects(startConsole({machine:'GamePC',stateDir,host:'other.invalid'}),{code:'INVALID_CONFIG'})
-  await assert.rejects(startConsole({machine:'GamePC',stateDir:'.'}),{code:'INVALID_CONFIG'})
+  await assert.rejects(startConsole({machine:'Atlas-7',stateDir,host:'other.invalid'}),{code:'INVALID_CONFIG'})
+  await assert.rejects(startConsole({machine:'Atlas-7',stateDir:'.'}),{code:'INVALID_CONFIG'})
 })
 
 test('scope every request to loopback, exact paths, authenticated same-origin JSON', async t=>{
@@ -82,7 +82,7 @@ test('scope every request to loopback, exact paths, authenticated same-origin JS
     [404,'/../app.mjs',{}, {},'GET'],[404,'/%2e%2e/app.mjs',{}, {},'GET'],
     [404,'/console.js?x=1',{}, {},'GET'],
     [400,'/api/action',{action:'run',ref:'host.file.apply'}],
-    [400,'/api/action',{action:'hold',operationId:'a',incidentId:'a',revision:0,target:'StreamingPC'}],
+    [400,'/api/action',{action:'hold',operationId:'a',incidentId:'a',revision:0,target:'Borealis_2'}],
     [400,'/api/action',{action:'disable',id:'system.info',expectedRevision:'x',operationId:'!'}]
   ]) {
     const reply = await send(...args)
@@ -111,7 +111,7 @@ test('serve only packaged assets without authorization or embedded tokens',async
 })
 
 test('status and toggles share engine state, preserve revision checks and replay across restart',async t=>{
-  const {status,action,send,machine,stateDir,close,authorization,cleanup} = await fixture(t,'StreamingPC')
+  const {status,action,send,machine,stateDir,close,authorization,cleanup} = await fixture(t,'Borealis_2')
   const app = createApp({machine,stateDir})
   cleanup(app.close)
   const initial = await status()
@@ -159,7 +159,7 @@ test('paginate actual IO definitions and protect engine controls',async t=>{
   const {revision} = await app.dispatch('capabilities.describe',{ref:'host.catalog.disable'})
   const request = {action:'disable',id:'catalog.disable',operationId:'blocked',expectedRevision:revision}
   assert.equal((await send('/api/action',request)).status,403)
-  assert.equal((await send('/api/action',{...request,target:'GamePC'})).status,400)
+  assert.equal((await send('/api/action',{...request,target:'Atlas-7'})).status,400)
 })
 
 test('timeline and operator hold, release and assistance use real incident revisions',async t=>{
@@ -168,7 +168,8 @@ test('timeline and operator hold, release and assistance use real incident revis
   cleanup(()=>incidents.close())
   const event = incidents.observe({service:true,internet:false,peer:true})
   const observed = await status()
-  assert.deepEqual(observed.heart,event)
+  assert.deepEqual(observed.heart,{...event,desktop:{status:'unconfigured'}})
+  assert.deepEqual(incidents.current(),event,'desktop telemetry must not mutate incident history')
   assert.equal(observed.activity[0].at,event.observedAt)
   const decide = (action,{incidentId,revision})=>({action,incidentId,revision,operationId:action})
   const hold = decide('hold',event)
@@ -188,20 +189,20 @@ test('timeline and operator hold, release and assistance use real incident revis
 test('explicit CLI produces one usable loopback URL', {timeout:10000}, async t=>{
   const {stateDir,cleanup} = temporaryState(t)
   const child = spawn(process.execPath,[fileURLToPath(new URL('../src/console.mjs',import.meta.url)),
-    '--machine','GamePC','--state',stateDir])
+    '--machine','Atlas-7','--state',stateDir])
   const exited = once(child,'exit')
   cleanup(async()=>{child.kill(); await exited})
   let output = ''
   child.stdout.setEncoding('utf8').on('data',chunk=>{output+=chunk})
   await Promise.race([once(child.stdout,'data'),exited])
-  assert.equal((await client(output.trim()).status()).machine,'GamePC')
+  assert.equal((await client(output.trim()).status()).machine,'Atlas-7')
   assert.equal(output.split('\n').length,2)
 })
 
 test('desktop-owned console exits cleanly on a lost parent pipe', {timeout:10000}, async t=>{
   const {stateDir,cleanup} = temporaryState(t)
   const child = spawn(process.execPath,[fileURLToPath(new URL('../src/console.mjs',import.meta.url)),
-    '--machine','GamePC','--state',stateDir,'--parent-pipe'])
+    '--machine','Atlas-7','--state',stateDir,'--parent-pipe'])
   const exited = once(child,'exit')
   cleanup(async()=>{child.kill(); await exited})
   let output = ''
@@ -209,8 +210,53 @@ test('desktop-owned console exits cleanly on a lost parent pipe', {timeout:10000
   await Promise.race([once(child.stdout,'data'),exited])
   assert.match(output,/^http:\/\/127\.0\.0\.1:/)
   const session = client(output.trim())
-  assert.equal((await session.status()).machine,'GamePC')
+  assert.equal((await session.status()).machine,'Atlas-7')
   child.stdin.end()
   assert.deepEqual(await exited,[0,null])
   await assert.rejects(session.status(),{code:'ECONNREFUSED'})
+})
+
+test('portable settings persist without retargeting an incident or receipt', async t=>{
+  const {status,action,send,machine,stateDir,close,cleanup}=await fixture(t,'North_73')
+  const incidents=new Incidents(join(stateDir,'incidents.sqlite'),machine)
+  cleanup(()=>incidents.close())
+  const fresh=await status()
+  const {incidentId,revision}=incidents.observe({service:true,internet:false,peer:true})
+  await action({action:'hold',incidentId,revision,operationId:'hold-portable'})
+  const tool=fresh.tools.find(row=>row.id==='system.info')
+  const change={action:'disable',id:tool.id,expectedRevision:tool.revision,operationId:'portable-receipt'}
+  await action(change)
+  const app=createApp({machine,stateDir})
+  cleanup(app.close)
+  const receipt=()=>app.dispatch('capabilities.read',{ref:'host.operation.status',args:{operationId:change.operationId}})
+  const recorded=await receipt()
+  const {settings}=fresh
+  const values={...settings.values,localName:'北のスタジオ',peerName:'Taller Cafe\u0301',peerId:'South_11',
+    serverTitle:'連携 — MCP',localSide:'right',compact:true,searchLimit:9}
+  const save=(revision,values)=>send('/api/settings',{revision,values})
+  assert.equal((await send('/api/settings',{revision:0,values},{authorization:null})).status,401)
+  for (const invalid of [{localName:'\u202eTwin'},{peerName:machine.toUpperCase()},{peerId:machine.toUpperCase()},
+    {searchLimit:51},{localSide:'middle'},{target:'South_11'}]) {
+    assert.equal((await save(settings.revision,{...values,...invalid})).status,400)
+  }
+  assert.deepEqual((await status()).settings,settings)
+  assert.equal((await save(settings.revision,values)).status,200)
+  const stale=await save(settings.revision,{...values,localName:'Stale draft'})
+  assert.equal(stale.status,409)
+  assert.equal(JSON.parse(stale.text).error,'STALE_REVISION')
+  assert.deepEqual(await receipt(),recorded)
+  assert.equal(recorded.target,machine)
+  await close()
+  const next=await startConsole({machine,stateDir})
+  cleanup(next.close)
+  const restarted=client(next.url)
+  const statusAfter=await restarted.status()
+  assert.equal(statusAfter.machine,machine)
+  assert.equal(statusAfter.heart.incidentId,incidentId)
+  assert.equal(statusAfter.heart.held,true)
+  assert.deepEqual(statusAfter.settings,{revision:1,values:{...values,peerName:'Taller Café'},previous:settings.values})
+  assert.deepEqual(await restarted.action(change),{ok:true})
+  assert.deepEqual(await receipt(),recorded)
+  assert.equal((await restarted.send('/api/settings',{revision:1,values:statusAfter.settings.previous})).status,200)
+  assert.deepEqual((await restarted.status()).settings.values,settings.values)
 })

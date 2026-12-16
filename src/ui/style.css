@@ -89,9 +89,9 @@ select {appearance:auto;min-width:10rem;background-color:#101926}
 #incident button:hover {background-color:#434458}
 #details {flex-basis:100%; padding:.65rem .4rem; border-top:1px solid #9c711b; overflow-wrap:anywhere}
 #details p {margin-bottom:.5rem}
-.game {--neon:#aa26ff;--accent:var(--violet)}
-.stream {--neon:#00e89d;--accent:var(--mint)}
-.game,.stream {color:var(--accent)}
+.left {--neon:#aa26ff;--accent:var(--violet)}
+.right {--neon:#00e89d;--accent:var(--mint)}
+.left,.right {color:var(--accent)}
 .twins {
   position:relative; isolation:isolate; display:grid; grid-template-columns:35% 30% 35%;
   margin:.8rem -.25rem .6rem; border:1px solid transparent; border-radius:.54rem;
@@ -211,4 +211,19 @@ code {color:#99c7da;font-size:.85rem;margin-left:.8rem}
   button:focus-visible,input:focus-visible,select:focus-visible {outline:3px dashed Highlight}
   td::before {border:1px solid CanvasText}
   .tower,#openTools svg {forced-color-adjust:none}
+}
+
+#settings {max-width:54rem}
+#settings fieldset {display:grid;grid-template-columns:minmax(11rem,1fr) minmax(0,1fr);gap:.75rem;border:1px solid var(--edge);margin:1rem 0;padding:1rem}
+#settings fieldset p {grid-column:1/-1;margin:0 0 .5rem}
+#settings input:not([type="checkbox"]),#settings select {width:100%;min-width:0}
+#settings input[type="checkbox"] {justify-self:start;accent-color:var(--mint)}
+#settings label {align-self:center}
+.settings-actions {display:flex;flex-wrap:wrap;gap:.6rem}
+#saveSettings:enabled {border-color:var(--mint);background:#1d544d;font-weight:700}
+#saveSettings:enabled:hover {background:#28665d}
+#settingsPreview {border-inline-start:2px solid var(--mint);padding-inline-start:1rem;overflow-wrap:anywhere}
+#brandTitle,#localLabel,.pc h2,th.left,th.right {overflow-wrap:anywhere}
+@media (max-width:600px) {
+  #settings fieldset {grid-template-columns:minmax(0,1fr)}
 }

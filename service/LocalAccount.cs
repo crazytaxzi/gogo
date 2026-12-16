@@ -8,9 +8,9 @@ using System.Security.Principal;
 
 namespace Sentionce.Service;
 
-// Engineering endpoint for a single unelevated account. Neither caller-supplied
-// identifiers nor an interactive desktop are part of the trust decision.
-sealed record LocalAccount(SecurityIdentifier Sid, SecurityIdentifier Integrity)
+// Normal MCP connections must match the server's unelevated identity,
+// integrity level and OS-assigned logon session. Desktop presence is separate.
+sealed record LocalAccount(SecurityIdentifier Sid, SecurityIdentifier Integrity, uint Session)
 {
     [DllImport("advapi32.dll", SetLastError = true)]
     static extern bool GetTokenInformation(SafeAccessTokenHandle token, int infoClass,
@@ -24,28 +24,38 @@ sealed record LocalAccount(SecurityIdentifier Sid, SecurityIdentifier Integrity)
             sid.IsWellKnown(WellKnownSidType.NetworkServiceSid))
             throw new HostFailure("UNSAFE_IDENTITY");
 
-        const int tokenElevation = 20, tokenIntegrityLevel = 25;
+        const int tokenSessionId = 12, tokenElevation = 20, tokenIntegrityLevel = 25;
         const int size = 256; // TOKEN_MANDATORY_LABEL including its inline SID
         var buffer = Marshal.AllocHGlobal(size);
         try
         {
-            if (!GetTokenInformation(user.AccessToken, tokenElevation, buffer, size, out _) ||
+            // TOKEN_ELEVATION is a single DWORD. Windows rejects a larger length
+            // with ERROR_BAD_LENGTH even when the allocation is large enough.
+            if (!GetTokenInformation(user.AccessToken, tokenElevation, buffer, sizeof(uint), out int length) ||
+                length != sizeof(uint) ||
                 Marshal.ReadInt32(buffer) != 0 ||
+                !GetTokenInformation(user.AccessToken, tokenSessionId, buffer, sizeof(uint), out length) ||
+                length != sizeof(uint))
+                throw new HostFailure("UNSAFE_IDENTITY");
+            uint session = unchecked((uint)Marshal.ReadInt32(buffer));
+            if (session == uint.MaxValue ||
                 !GetTokenInformation(user.AccessToken, tokenIntegrityLevel, buffer, size, out _))
                 throw new HostFailure("UNSAFE_IDENTITY");
 
-            return new(sid, new SecurityIdentifier(Marshal.ReadIntPtr(buffer)));
+            return new(sid, new SecurityIdentifier(Marshal.ReadIntPtr(buffer)), session);
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    public NamedPipeServerStream Listen(string name)
+    public NamedPipeServerStream Listen(string name) => ListenAs(name, Sid);
+
+    internal static NamedPipeServerStream ListenAs(string name, SecurityIdentifier account)
     {
         var acl = new PipeSecurity();
         acl.SetAccessRuleProtection(true, false);
         acl.AddAccessRule(new PipeAccessRule(new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
             PipeAccessRights.FullControl, AccessControlType.Deny));
-        acl.AddAccessRule(new PipeAccessRule(Sid, PipeAccessRights.FullControl, AccessControlType.Allow));
+        acl.AddAccessRule(new PipeAccessRule(account, PipeAccessRights.FullControl, AccessControlType.Allow));
         try
         {
             // A single server instance reserves the name across Disconnect and reconnect.

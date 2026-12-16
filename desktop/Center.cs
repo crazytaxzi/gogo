@@ -17,12 +17,16 @@ internal sealed partial class Center : Window
     readonly StackPanel content = new();
     readonly ScrollViewer scroll = new() { VerticalScrollBarVisibility=ScrollBarVisibility.Auto };
     readonly TextBlock title = Label("",30,White,true), stamp = Label("",13,Muted), notice = Label("",14,Amber);
-    readonly string[] sections = ["Overview","Toolbox","Activity","Incidents"];
-    readonly Button[] nav = new Button[4];
+    readonly string[] sections = ["Overview","Toolbox","Activity","Incidents","Settings"];
+    readonly Button[] nav = new Button[5];
     readonly Button refresh;
     readonly Dictionary<string,Button> switches = new();
     readonly ConsoleSession session;
     readonly string machine;
+    readonly TextBlock hostLabel=Label("",17,White,true);
+    Profile ProfileNow => current.Settings.Values;
+    string LocalName => ProfileNow.LocalName;
+    bool LocalLeft => ProfileNow.LocalSide=="left";
     Task pending = Task.CompletedTask;
     Status current = null!;
     int page;
@@ -90,7 +94,7 @@ internal sealed partial class Center : Window
         if(!valid) return;
         var now=DateTimeOffset.UtcNow;
         stamp.Text="Snapshot   "+Age(current.UpdatedAt,now);
-        age.Text=machine+" observation   "+Age(current.Heart.ObservedAt,now)+"     /     Peer   No reading";
+        age.Text=LocalName+" observation   "+Age(current.Heart.ObservedAt,now)+"     /     "+ProfileNow.PeerName+"   No reading";
     }
     static string DisplayState(string code)=>code switch {
         "AWAITING_OPERATOR"=>"Awaiting operator",
@@ -125,13 +129,13 @@ internal sealed partial class Center : Window
         brand.Margin=new Thickness(13,0,0,26);
         DockPanel.SetDock(brand,Dock.Top);
         side.Children.Add(brand);
-        var host=Stack(Label("LOCAL MACHINE",12,Muted,true),Label(machine,19,machine=="GamePC"?Purple:Mint,true));
+        var host=Stack(Label("LOCAL MACHINE",12,Muted,true),hostLabel);
         host.Margin=new Thickness(13,0,0,0);
         DockPanel.SetDock(host,Dock.Bottom);
         side.Children.Add(host);
         var menu=new StackPanel();
         side.Children.Add(menu);
-        string[] icons=["\uE80F","\uE821","\uE81C","\uE7BA"];
+        string[] icons=["\uE80F","\uE821","\uE81C","\uE7BA","\uE713"];
         for(int i=0;i<nav.Length;i++)
         {
             int destination=i;
@@ -151,6 +155,7 @@ internal sealed partial class Center : Window
         refresh=ActionButton("_Refresh",RefreshStatus);
         refresh.ToolTip="Read local status again (F5)";
         PreviewKeyDown+=(_,e)=>{ if(e.Key==Key.F5 && refresh.IsEnabled) { RefreshStatus(); e.Handled=true; } };
+        AutomationProperties.SetLiveSetting(notice,AutomationLiveSetting.Polite);
         stamp.Margin=new Thickness(8,0,18,0);
         var header=Pair(title,Pair(stamp,refresh));
         var top=Stack(header,notice);
@@ -174,15 +179,24 @@ internal sealed partial class Center : Window
         busy=true;
         refresh.IsEnabled=content.IsEnabled=false;
         notice.Foreground=Ink(Muted);
+        bool retainDraft=valid && page==4 && checkProfileRevision!=null;
         notice.Text=command==null ? "Reading local status..." : "Recording change...";
         try
         {
-            bool accepted=command==null || await session.Apply(command);
+            string? error=command is SaveProfile edit ? await session.Save(edit) : null;
+            bool accepted=command is null or SaveProfile || await session.Apply(command);
             current=await session.Read();
             valid=true;
+            hostLabel.Text=LocalName;
+            hostLabel.ToolTip=machine;
+            hostLabel.Foreground=Ink(LocalLeft?Purple:Mint);
+            Title=ProfileNow.ServerTitle+"  /  Control Center  /  "+LocalName;
             Tick();
-            notice.Text=accepted ? "" : "Change declined. Review the refreshed status before trying again.";
-            Draw();
+            notice.Text=error ?? (command is SaveProfile
+                ? "Settings saved. Names and layout updated. Restart the MCP connection to use the new defaults."
+                : accepted ? "" : "Change declined. Review the refreshed status before trying again.");
+            if(retainDraft && (command==null || error!=null)) checkProfileRevision?.Invoke();
+            else Draw();
         }
         catch(Exception)
         {
@@ -197,6 +211,8 @@ internal sealed partial class Center : Window
             notice.Foreground=Ink(Amber);
             content.IsEnabled=refresh.IsEnabled=true;
             busy=false;
+            System.Windows.Automation.Peers.UIElementAutomationPeer.CreatePeerForElement(notice)?.RaiseAutomationEvent(
+                System.Windows.Automation.Peers.AutomationEvents.LiveRegionChanged);
         }
     }
     void Draw()
@@ -209,6 +225,7 @@ internal sealed partial class Center : Window
         title.Text=sections[page];
         content.Children.Clear();
         switches.Clear();
+        checkProfileRevision=null;
         search=null;
         if(!valid) return;
         switch(page)
@@ -217,6 +234,7 @@ internal sealed partial class Center : Window
             case 1: Toolbox(); break;
             case 2: Activity(100); break;
             case 3: Incidents(); break;
+            case 4: PreferencesPage(); break;
         }
     }
     void Add(UIElement element)=>content.Children.Add(element);
@@ -229,20 +247,20 @@ internal sealed partial class Center : Window
     }
     static TextBlock Value(bool? status)=>Label(status switch { true=>"Healthy", false=>"Down", _=>"Unknown" },
         16,status switch { true=>Mint, false=>Amber, _=>Muted },true);
-    Border Machine(string name,string accent,string tint)
+    Border Machine(string name,string accent,string tint,bool left)
     {
-        bool local=machine==name;
+        bool local=LocalLeft==left;
         var ram=current.Memory;
         double used=100.0*(ram.TotalBytes-ram.AvailableBytes)/ram.TotalBytes;
         var uptime=TimeSpan.FromSeconds(current.UptimeSeconds);
         var details=Stack(Label(local?"LOCAL":"PEER",12,Muted,true),Label(name,20,accent,true),
             Label(local?$"RAM {used:F0}% used  /  {ram.TotalBytes/1073741824d:F1} GiB":"RAM unknown",15),
             Label(local?$"Uptime {uptime.Days}d {uptime.Hours}h {uptime.Minutes}m":"Uptime unknown",14,Muted));
-        var tower=Tower(accent,name=="StreamingPC");
+        var tower=Tower(accent,!left);
         var flex=new DockPanel();
         flex.Children.Add(tower); flex.Children.Add(details);
         return new Border { Background=Fade(tint,"#0D1D2C"), CornerRadius=new CornerRadius(8),
-            Margin=name=="GamePC"?new Thickness(0,0,6,0):new Thickness(6,0,0,0),
+            Margin=left?new Thickness(0,0,6,0):new Thickness(6,0,0,0),
             BorderBrush=Ink(accent), BorderThickness=new Thickness(1,1,1,1),
             Padding=new Thickness(9,14,9,14), Child=flex };
     }
@@ -265,15 +283,17 @@ internal sealed partial class Center : Window
                 controls.Children.Add(take);
                 switches["takeOver"]=take;
             }
-            var warning=Pair(Label(machine+"   /   "+DisplayState(h.State),17,Amber,true),controls);
+            var warning=Pair(Label(LocalName+"   /   "+DisplayState(h.State),17,Amber,true),controls);
             Add(new Border { Child=warning, Padding=new Thickness(14,10,14,10), Background=Ink("#352710"),
                 BorderBrush=Ink(Amber), BorderThickness=new Thickness(4,0,0,0), Margin=new Thickness(0,0,0,14) });
         }
-        Add(Columns([4,2,4],Machine("GamePC",Purple,"#30204A"),PeerLink(),Machine("StreamingPC",Mint,"#0A3538")));
+        var left=LocalLeft?LocalName:ProfileNow.PeerName;
+        var right=LocalLeft?ProfileNow.PeerName:LocalName;
+        Add(Columns([4,2,4],Machine(left,Purple,"#30204A",true),PeerLink(),Machine(right,Mint,"#0A3538",false)));
         Heading("Service health");
-        Add(Line(Columns([4,3,3],Label("Last observation",15,Muted),Label("GamePC",17,Purple,true),Label("StreamingPC",17,Mint,true))));
+        Add(Line(Columns([4,3,3],Label("Last observation",15,Muted),Label(left,17,Purple,true),Label(right,17,Mint,true))));
         void Row(string label, bool? value)=>Add(Line(Columns([4,3,3],Label(label),
-            Value(machine=="GamePC"?value:null),Value(machine=="StreamingPC"?value:null))));
+            Value(LocalLeft?value:null),Value(LocalLeft?null:value))));
         Row("MCP service",h.Evidence.Service);
         Row("Internet",h.Evidence.Internet);
         Row("Peer reachability",h.Evidence.Peer);
@@ -286,7 +306,7 @@ internal sealed partial class Center : Window
     void Toolbox()
     {
         int enabled=current.Tools.Count(t=>t.Enabled && !t.Conflict);
-        Add(Label($"{enabled} of {current.Tools.Length} tools enabled on {machine}",16,Muted));
+        Add(Label($"{enabled} of {current.Tools.Length} tools enabled on {LocalName}",16,Muted));
         foreach(var t in current.Tools)
         {
             var change=ActionButton(t.Enabled?"Disable":"Enable",()=>Start(new {
@@ -327,7 +347,7 @@ internal sealed partial class Center : Window
             bar.Children.Add(caption);
             bar.Children.Add(clear);
             bar.Children.Add(field);
-            Add(Label("Tool changes this session and the latest incident on "+machine+". Up to 100 events.",15,Muted));
+            Add(Label("Tool changes this session and the latest incident on "+LocalName+". Up to 100 events.",15,Muted));
             Add(bar);
         }
         Add(list);
@@ -339,9 +359,11 @@ internal sealed partial class Center : Window
             string query=page==2 ? filter.Trim() : "";
             shown=0;
             foreach(var e in current.Activity.Where(e=>
-                $"{e.At} {e.Action} {e.Detail} {DisplayState(e.Detail)}".Contains(query,StringComparison.OrdinalIgnoreCase)).Take(limit))
+                $"{e.At} {e.Action} {e.Detail} {DisplayState(e.Detail)} {LocalName} {machine}".Contains(query,StringComparison.OrdinalIgnoreCase)).Take(limit))
             {
-                list.Children.Add(Line(Columns([4,3,4],Label(e.At,14,Muted),Label(e.Action,15,Mint,true),Label(DisplayState(e.Detail),15))));
+                list.Children.Add(Line(Columns([4,3,4],Label(e.At,14,Muted),
+                    Stack(Label(LocalName,14,LocalLeft?Purple:Mint,true),Label(e.Action,15,White,true)),
+                    Label(DisplayState(e.Detail),15))));
                 shown++;
             }
             if(shown==0) list.Children.Add(Line(Label(query.Length==0?"No activity recorded.":"No matching activity.",15,Muted)));
@@ -350,7 +372,7 @@ internal sealed partial class Center : Window
     void Incidents()
     {
         var h=current.Heart;
-        Add(Label(machine+"   /   "+DisplayState(h.State),20,h.IncidentId==null?Muted:Amber,true));
+        Add(Label(LocalName+"   /   "+DisplayState(h.State),20,h.IncidentId==null?Muted:Amber,true));
         Add(Line(Label(h.ObservedAt==null ? "No local observations recorded." : "Last observed at "+h.ObservedAt,15,Muted)));
         if(h.IncidentId==null) { Heading("No active incident"); return; }
         Heading("Active incident");

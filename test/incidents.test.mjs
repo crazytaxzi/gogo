@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Incidents } from '../src/incidents.mjs'
 
-function fixture(t, machine = 'GamePC') {
+function fixture(t, machine = 'Atlas-7') {
   const folder = mkdtempSync(join(tmpdir(), 'twin-inc-'))
   const file = join(folder, 'journal.sqlite')
   const stores = []
@@ -23,7 +23,6 @@ const healthy = { service: true, internet: true, peer: true }
 const wan = { ...healthy, internet: false }
 const offline = { ...wan, peer: false }
 const reply = ({ incidentId, revision }, decision) => ({ incidentId, revision, decision })
-const questions = db => db.pending().filter(event => event.type === 'mcp.internet_lost')
 
 test('unknown evidence cannot activate ALERT or establish health', t => {
   const db = fixture(t)()
@@ -31,30 +30,31 @@ test('unknown evidence cannot activate ALERT or establish health', t => {
   assert.equal(db.observe(healthy, 1).state, 'HEALTHY')
   assert.equal(db.observe({ ...healthy, peer: null }, 2).state, 'SUSPECT')
   assert.equal(db.observe({ ...wan, peer: null }, 3).state, 'SUSPECT')
-  assert.deepEqual(questions(db), [])
   assert.equal(db.observe(offline, 4).state, 'ALERT')
   assert.equal(db.observe({ ...wan, peer: null }, 5).state, 'SUSPECT')
   assert.equal(db.observe({ ...healthy, service: false }, 6).state, 'ALERT')
 })
 
-test('one current question, hold replay and release across restart and competing writers', t => {
-  const open = fixture(t, 'StreamingPC')
+test('one current decision revision with hold replay and release across restart and competing writers', t => {
+  const open = fixture(t, 'Borealis_2')
   const db = open()
   const outage = db.observe(wan, 1)
   assert.equal(outage.state, 'AWAITING_OPERATOR')
   assert.equal(db.observe(wan, 2).revision, outage.revision)
-  const [question] = questions(db)
-  assert.equal(question.title, 'StreamingPC MCP no ISP')
-  assert.equal(question.question, 'Have you got this covered?')
+  const [report] = db.pending()
+  assert.equal(report.type, 'incident_report')
+  assert.equal(report.machine, 'Borealis_2')
+  assert.equal(report.state, 'AWAITING_OPERATOR')
+  assert.equal(report.revision, outage.revision)
   const other = open()
-  assert.deepEqual(questions(other), [question])
+  assert.deepEqual(other.pending(), [report])
   const hold = reply(outage, 'hold')
   assert.equal(db.decide(hold, 3).state, 'OPERATOR_HOLD')
   assert.throws(() => other.decide(reply(outage, 'help'), 4), { code: 'STALE_DECISION' })
   db.close()
   other.close()
   const reopened = open()
-  assert.deepEqual(questions(reopened), [])
+  assert.equal(reopened.pending().at(-1).state, 'OPERATOR_HOLD')
   const held = reopened.observe(offline, 5)
   assert.equal(held.state, 'OPERATOR_HOLD')
   assert.deepEqual(reopened.decide(hold, 6), held)
@@ -62,20 +62,17 @@ test('one current question, hold replay and release across restart and competing
   assert.equal(reopened.timeline(outage.incidentId).filter(e => e.decision === 'hold').length, 1)
 })
 
-test('reconnection replaces stale prompts, help sticks, consecutive health closes once', t => {
+test('reconnection rejects stale decisions, help sticks, consecutive health closes once', t => {
   const open = fixture(t)
   const db = open()
   const first = db.observe(wan, 1)
   db.observe(offline, 2)
-  assert.deepEqual(questions(db), [])
   const next = db.observe(wan, 3)
   assert.equal(next.incidentId, first.incidentId)
-  assert.equal(questions(db).length, 1)
-  assert.equal(questions(db)[0].revision, next.revision)
+  assert.equal(db.pending().at(-1).revision, next.revision)
   assert.throws(() => db.decide(reply(first, 'hold'), 4), { code: 'STALE_DECISION' })
   assert.equal(db.decide(reply(next, 'help'), 5).state, 'ALERT')
   assert.equal(db.observe(wan, 6).state, 'ALERT')
-  assert.deepEqual(questions(db), [])
   assert.equal(db.observe(healthy, 7).state, 'RECOVERING')
   db.observe({ ...healthy, internet: null }, 8)
   db.observe(healthy, 9)
@@ -85,6 +82,8 @@ test('reconnection replaces stale prompts, help sticks, consecutive health close
   assert.equal(restarted.observe(healthy, 11).incidentId, null)
   assert.equal(restarted.observe(healthy, 12).state, 'HEALTHY')
   assert.equal(restarted.pending().filter(e => e.result === 'RESTORED').length, 1)
+  assert.equal(restarted.latestIncident(), first.incidentId)
+  assert.equal(restarted.timeline(first.incidentId).at(-1).result, 'RESTORED')
   assert.notEqual(restarted.observe(wan, 13).incidentId, first.incidentId)
 })
 
@@ -92,7 +91,7 @@ test('held recovery reports operator handling and rejects malformed or old evide
   const open = fixture(t)
   const db = open()
   const first = db.observe(wan, 10)
-  assert.throws(() => open('StreamingPC'), { code: 'MACHINE_MISMATCH' })
+  assert.throws(() => open('Borealis_2'), { code: 'MACHINE_MISMATCH' })
   for (const invalid of [{ ...wan, peer: 0 }, { ...wan, extra: true }, {}, null])
     assert.throws(() => db.observe(invalid, 11), { code: 'INVALID_INPUT' })
   assert.throws(() => db.observe(healthy, 9), { code: 'STALE_OBSERVATION' })
@@ -103,7 +102,7 @@ test('held recovery reports operator handling and rejects malformed or old evide
   assert.equal(db.pending().at(-1).result, 'OPERATOR HANDLED')
 })
 
-test('a delayed hold retry cannot undo explicit release or create an extra question', t => {
+test('a delayed hold retry cannot undo explicit release or create an extra report', t => {
   const db = fixture(t)()
   const issue = db.observe(wan, 1)
   const hold = reply(issue, 'hold')
@@ -113,10 +112,10 @@ test('a delayed hold retry cannot undo explicit release or create an extra quest
   assert.throws(() => db.decide(reply(held, 'help'), 4), { code: 'INVALID_DECISION' })
   const released = db.decide(reply(held, 'release'), 5)
   assert.equal(released.state, 'AWAITING_OPERATOR')
+  const pending = db.pending()
   assert.deepEqual(db.decide(hold, 6), released)
-  assert.equal(questions(db).length, 1)
-  assert.equal(questions(db)[0].revision, released.revision)
+  assert.deepEqual(db.pending(), pending)
+  assert.equal(pending.at(-1).revision, released.revision)
   assert.equal(db.observe(healthy, 7).healthyChecks, 1)
   assert.equal(db.observe(healthy, 7).healthyChecks, 1)
-  assert.deepEqual(questions(db), [])
 })

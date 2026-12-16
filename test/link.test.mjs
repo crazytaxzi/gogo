@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { Catalog } from '../src/catalog.mjs'
 import { startLink } from '../src/link.mjs'
 
-const game = 'GamePC', stream = 'StreamingPC'
+const game = 'Atlas-7', stream = 'Borealis_2'
 const tool = {id:'file.read', handler:'file.read', title:'Read', description:'Read a file'}
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 function store(t,machine) {
@@ -18,7 +18,7 @@ function store(t,machine) {
 }
 function open(t,machine,db,options={}) {
   const input = new PassThrough(), output = new PassThrough()
-  const config = {machine,input,output,intervalMs:40,health:()=>({machine,state:'SUSPECT'}),
+  const config = {machine,peer:machine===game?stream:game,input,output,intervalMs:40,health:()=>({machine,state:'SUSPECT'}),
     snapshot:()=>db.exportChanges(),merge:packet=>db.merge(packet),...options}
   const link = startLink(config)
   t.after(link.close)
@@ -37,6 +37,16 @@ function connect(t,a,b) {
   const right = open(t,stream,b,{input:ab,output:ba})
   return {left,right,synced:()=>left.status().synced && right.status().synced}
 }
+
+test('a protocol violation closes its owning transport exactly once',t=>{
+  const db=store(t,game)
+  let closures=0
+  const link=open(t,game,db,{onClose:()=>{closures++}})
+  link.input.write(Buffer.from('{}\n'))
+  assert.equal(closures,1)
+  link.close()
+  assert.equal(closures,1)
+})
 
 test('two stores reconcile offline edits, later toggles, conflicts and offline deletions',async t=>{
   const a=store(t,game), b=store(t,stream)
@@ -95,7 +105,7 @@ test('invalid peer, destination, extra data, invalid health, commands and malfor
     await until(()=>link.input.listenerCount('data')===0)
     assert.equal(link.status().connected,false)
   }
-  assert.throws(()=>open(t,'Other',db),{code:'INVALID_MACHINE'})
+  assert.throws(()=>open(t,'bad/id',db),{code:'INVALID_MACHINE'})
 })
 
 test('reject forged digest, invalid revision or incomplete ancestry before merge callback',async t=>{
@@ -138,10 +148,10 @@ test('real paired stdio process converges and exits on stream loss', {timeout:60
   const child=spawn(process.execPath,['--input-type=module','-e',`
     import { Catalog } from './src/catalog.mjs'
     import { startLink } from './src/link.mjs'
-    const machine='StreamingPC'
+    const machine='Borealis_2'
     const db=new Catalog(':memory:',machine,['file.read'])
     db.put(${JSON.stringify(tool)})
-    startLink({machine,input:process.stdin,output:process.stdout,intervalMs:80,
+    startLink({machine,peer:'Atlas-7',input:process.stdin,output:process.stdout,intervalMs:80,
       health:()=>({machine,state:'ALERT'}),snapshot:()=>db.exportChanges(),merge:p=>db.merge(p)})
     process.on('exit',()=>{if(!db.get('reader')) process.exitCode=2;db.close()})
   `],{cwd:new URL('../',import.meta.url)})

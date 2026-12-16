@@ -11,12 +11,14 @@
     <TwinModule Include="$(TwinSrc)\catalog.mjs" />
     <TwinModule Include="$(TwinSrc)\check.mjs" />
     <TwinModule Include="$(TwinSrc)\continuity.mjs" />
+    <TwinModule Include="$(TwinSrc)\enrollment.mjs" />
     <TwinModule Include="$(TwinSrc)\incidents.mjs" />
     <TwinModule Include="$(TwinSrc)\link.mjs" />
     <TwinModule Include="$(TwinSrc)\main.mjs" />
     <TwinModule Include="$(TwinSrc)\operations.mjs" />
     <TwinModule Include="$(TwinSrc)\peer.mjs" />
     <TwinModule Include="$(TwinSrc)\protocol.mjs" />
+    <TwinModule Include="$(TwinSrc)\settings.mjs" />
     <TwinModule Include="$(TwinSrc)\tools.mjs" />
     <TwinModule Include="$(TwinSrc)\console.mjs" Condition="'$(IncludeConsole)' == 'true'" />
     <TwinPayload Include="$(NodeRuntime)" Link="runtime\node.exe" />

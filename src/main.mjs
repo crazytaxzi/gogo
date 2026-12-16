@@ -2,6 +2,43 @@
 import { once } from 'node:events'
 import { parseArgs } from 'node:util'
 import { createApp } from './app.mjs'
+import { connect } from 'node:net'
+import { performance } from 'node:perf_hooks'
+
+// Only the native parent provisions this per-process local status channel.
+// Accept one short line, count transport time against freshness and fail closed.
+function observer() {
+  const name = process.env.TWIN_SESSION_CHANNEL
+  delete process.env.TWIN_SESSION_CHANNEL
+  if (process.platform!=='win32' || name===undefined) return undefined
+  if (!/^TwinStatus-[a-f0-9]{32}$/.test(name)) return async()=>null
+  return ()=>new Promise(resolve=>{
+    const start=performance.now()
+    const socket=connect('\\\\.\\pipe\\'+name)
+    let message=''
+    const timer=setTimeout(()=>finish(null),600)
+    function finish(result) {
+      clearTimeout(timer)
+      socket.destroy()
+      resolve(result)
+    }
+    socket.once('error',()=>finish(null))
+    socket.once('close',()=>finish(null))
+    socket.on('data',chunk=>{
+      if (message.length+chunk.length>256) return finish(null)
+      message+=chunk.toString('utf8')
+      if (!message.includes('\n')) return
+      try {
+        const sample=JSON.parse(message)
+        if (sample.status==='ready') {
+          if (!Number.isSafeInteger(sample.ageMs) || sample.ageMs<0) return finish(null)
+          sample.ageMs+=Math.ceil(performance.now()-start)
+        }
+        finish(sample)
+      } catch { finish(null) }
+    })
+  })
+}
 
 function options() {
   const {values,tokens} = parseArgs({tokens:true, options:{
@@ -51,7 +88,7 @@ async function serve(app) {
 }
 
 try {
-  const app = createApp(options())
+  const app = createApp({...options(),desktopStatus:observer()})
   try { await serve(app) } finally { app.close() }
 } catch (error) {
   console.error(/^[A-Z][A-Z_0-9]*$/.test(error.code) ? error.code : 'SERVICE_ERROR')

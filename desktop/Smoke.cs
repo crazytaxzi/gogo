@@ -1,8 +1,10 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -17,17 +19,17 @@ internal sealed partial class Center
         var scratch = Path.GetFullPath(Path.Combine("refuse", "wpf", Guid.NewGuid().ToString("N")));
         Directory.CreateDirectory(scratch);
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
-        using var session = new ConsoleSession("GamePC", Path.Combine(scratch, "state"));
+        using var session = new ConsoleSession("Atlas-7", Path.Combine(scratch, "state"));
         app.Startup += async (_,_) =>
         {
             try
             {
-                var window = new Center(session, "GamePC");
+                var window = new Center(session, "Atlas-7");
                 await session.Connect();
                 window.RefreshStatus();
                 await window.Smoke(scratch);
                 File.WriteAllText(Path.Combine(scratch, "PASS.txt"),
-                    "Status, unknown evidence, navigation, disable, enable, filtered activity, overview takeover, incident controls, offscreen renders.");
+                    "Status, unknown evidence, navigation, disable, enable, filtered activity, overview takeover, settings preview, cancel, conflict, Unicode rename and restore, incident controls, offscreen renders.");
                 app.Shutdown(0);
             }
             catch (Exception error)
@@ -47,6 +49,13 @@ internal sealed partial class Center
         {
             if (!value) throw new InvalidOperationException(step);
         }
+        static IEnumerable<DependencyObject> Descendants(DependencyObject item)=>
+            LogicalTreeHelper.GetChildren(item).OfType<DependencyObject>()
+                .SelectMany(child=>new[]{child}.Concat(Descendants(child)));
+        TextBox Field(string caption)=>Descendants(content).OfType<TextBox>()
+            .Single(input=>AutomationProperties.GetLabeledBy(input) is TextBlock label && label.Text==caption);
+        CheckBox Choice(string caption)=>Descendants(content).OfType<CheckBox>()
+            .Single(input=>Equals(input.Content,caption));
         async Task Press(Button button)
         {
             Require(button.IsEnabled, "Control disabled");
@@ -69,7 +78,7 @@ internal sealed partial class Center
         }
         await pending;
         await Press(refresh);
-        Require(current.Machine == "GamePC" && current.Memory.TotalBytes > 0 &&
+        Require(current.Machine == "Atlas-7" && current.Memory.TotalBytes > 0 &&
             current.Heart.Evidence.Service == null && current.Tools.Length > 0, "Initial status");
         var now=DateTimeOffset.UtcNow;
         Require(Age(null,now)=="No reading" && Age(now.AddHours(-3).ToString("O"),now)=="3h ago" &&
@@ -116,6 +125,47 @@ internal sealed partial class Center
         Capture("Incident");
         await Press(switches["hold"]);
         Require(current.Heart.Held, "Hold");
+        await Press(nav[4]);
+        localField!.Text="北のスタジオ";
+        rightField!.IsChecked=true;
+        await Press(switches["previewSettings"]);
+        Require(profilePreview!.Text=="Atlas-7","Preview title visible");
+        Require(LocalLeft && LocalName=="Atlas-7","Preview isolated from active profile");
+        await Press(switches["cancelSettings"]);
+        Require(localField!.Text=="Atlas-7" && rightField!.IsChecked==false,"Cancel draft");
+        localField.Text="Draft";
+        var saved=current.Settings;
+        Require(await session.Save(new SaveProfile(saved.Revision,saved.Values with {ServerTitle="連携 MCP"}))==null,
+            "Concurrent profile writer");
+        await Press(refresh);
+        Require(localField.Text=="Draft" && !switches["saveSettings"].IsEnabled,"Stale draft preserved");
+        await Press(switches["cancelSettings"]);
+        Require(localField!.Text=="Atlas-7" && Title.StartsWith("連携 MCP",StringComparison.Ordinal),"Reload latest");
+        localField.Text="北のスタジオ";
+        rightField!.IsChecked=true;
+        Field("Peer display name").Text="Estación";
+        Field("MCP server title").Text="設備 MCP";
+        Field("Expected peer ID (optional)").Text="Ridge_75";
+        Field("Default search results (1–50)").Text="7";
+        Choice("Use the compact MCP interface by default").IsChecked=true;
+        await Press(switches["previewSettings"]);
+        Require(profilePreview!.Text=="設備 MCP" && ProfileNow.ServerTitle=="連携 MCP","Protocol draft preview");
+        await Press(switches["saveSettings"]);
+        Require(!LocalLeft && LocalName=="北のスタジオ" && current.Machine=="Atlas-7" &&
+            current.Heart.Held && hostLabel.Text==LocalName,"Rename while held");
+        Require(ProfileNow.PeerName=="Estación" && ProfileNow.PeerId=="Ridge_75" &&
+            ProfileNow.ServerTitle=="設備 MCP" && ProfileNow.Compact && ProfileNow.SearchLimit==7 &&
+            notice.Text.Contains("Restart the MCP connection",StringComparison.Ordinal),"Protocol defaults saved from editor");
+        Capture("Settings");
+        Require(((FrameworkElement)rightField!.Template.FindName("Mark",rightField)).Visibility==Visibility.Visible,
+            "Checked state visible");
+        rightField.IsChecked=false;
+        Require(((FrameworkElement)rightField.Template.FindName("Mark",rightField)).Visibility==Visibility.Collapsed,
+            "Unchecked state clear");
+        await Press(switches["restoreSettings"]);
+        await Press(switches["saveSettings"]);
+        Require(LocalLeft && LocalName=="Atlas-7" && current.Heart.Held && ProfileNow==(saved.Values with {ServerTitle="連携 MCP"}),"Restore profile");
+        await Press(nav[3]);
         await Press(switches["release"]);
         Require(!current.Heart.Held, "Release");
         await Press(switches["help"]);

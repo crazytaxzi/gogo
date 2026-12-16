@@ -22,7 +22,7 @@ function fixture(t) {
   return dir
 }
 
-for (const machine of ['GamePC','StreamingPC']) test(machine+' verifies a transient child only',t=>{
+for (const machine of ['Atlas-7','Borealis_2']) test(machine+' verifies a transient child only',t=>{
   const dir = fixture(t)
   const result = check(0,'--machine',machine,'--state',dir)
   assert.equal(result.machine,machine)
@@ -30,27 +30,27 @@ for (const machine of ['GamePC','StreamingPC']) test(machine+' verifies a transi
   assert.equal(result.platform,process.platform)
   assert.equal(result.incidentState,'SUSPECT')
   assert.equal(new Date(result.checkedAt).toISOString(),result.checkedAt)
-  const other = machine==='GamePC'?'StreamingPC':'GamePC'
+  const other = machine==='Atlas-7'?'Borealis_2':'Atlas-7'
   assert.equal(check(1,'--machine',other,'--state',dir).error,'MACHINE_MISMATCH')
 })
 
 test('bad configuration fails before opening the app',t=>{
   const dir = fixture(t)
-  for (const args of [[],['--state',dir],['--machine','GamePC','--state','.'],
-    ['--machine','Other','--state',dir],['--machine','GamePC','--machine','GamePC','--state',dir],
-    ['--machine','GamePC','--state',dir,'--compact']])
+  for (const args of [[],['--state',dir],['--machine','Atlas-7','--state','.'],
+    ['--machine','bad/id','--state',dir],['--machine','Atlas-7','--machine','Atlas-7','--state',dir],
+    ['--machine','Atlas-7','--state',dir,'--compact']])
     assert.equal(check(1,...args).error,'INVALID_CONFIG')
 })
 
 test('repeated checks preserve service failure, hold and independent evidence',t=>{
   const dir = fixture(t)
-  const db = new Incidents(join(dir,'incidents.sqlite'),'GamePC')
+  const db = new Incidents(join(dir,'incidents.sqlite'),'Atlas-7')
   try {
     const {incidentId,revision} = db.observe({service:false,internet:true,peer:false})
     const held = db.decide({incidentId,revision,decision:'hold'})
     const pending = db.pending()
     for(let i=0;i<2;i++)
-      assert.equal(check(0,'--machine','GamePC','--state',dir).incidentState,'OPERATOR_HOLD')
+      assert.equal(check(0,'--machine','Atlas-7','--state',dir).incidentState,'OPERATOR_HOLD')
     assert.deepEqual(db.current(),held)
     assert.deepEqual(db.pending(),pending)
   } finally { db.close() }
@@ -58,7 +58,7 @@ test('repeated checks preserve service failure, hold and independent evidence',t
 
 test('a disabled system.info prevents success even when the server starts',async t=>{
   const stateDir = fixture(t)
-  const machine = 'GamePC'
+  const machine = 'Atlas-7'
   const app = createApp({machine,stateDir})
   try {
     const {revision} = await app.dispatch('capabilities.describe',{ref:'host.system.info'})
@@ -72,13 +72,13 @@ test('corrupt storage fails closed without replacement',t=>{
   const dir = fixture(t)
   const file = join(dir,'incidents.sqlite')
   writeFileSync(file,'damaged'.repeat(100))
-  check(1,'--machine','GamePC','--state',dir)
+  check(1,'--machine','Atlas-7','--state',dir)
   assert.equal(readFileSync(file,'utf8'),'damaged'.repeat(100))
 })
 
 test('a probe cannot supply the third independent recovery observation',t=>{
   const dir = fixture(t)
-  const db = new Incidents(join(dir,'incidents.sqlite'),'GamePC')
+  const db = new Incidents(join(dir,'incidents.sqlite'),'Atlas-7')
   try {
     const now = Date.now()
     const healthy = {service:true,internet:true,peer:true}
@@ -86,7 +86,7 @@ test('a probe cannot supply the third independent recovery observation',t=>{
     db.observe(healthy,now-1)
     const recovering = db.observe(healthy,now)
     assert.equal(recovering.healthyChecks,2)
-    assert.equal(check(0,'--machine','GamePC','--state',dir).incidentState,'RECOVERING')
+    assert.equal(check(0,'--machine','Atlas-7','--state',dir).incidentState,'RECOVERING')
     assert.deepEqual(db.current(),recovering)
   } finally { db.close() }
 })

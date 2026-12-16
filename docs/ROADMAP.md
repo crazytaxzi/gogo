@@ -1,19 +1,75 @@
-# Revision 6 delivery gates
+# Roadmap
 
-[Overview](../README.md) · [Current architecture](ARCHITECTURE.md) · [Verification](TESTING.md)
+[Overview](../README.md) · [Architecture](ARCHITECTURE.md) · [Verification](TESTING.md)
 
-The intended product is one installable Windows application for two independently operating PCs. The current publication is an engineering source checkpoint. Each row below needs implementation or qualification before a release can be considered.
+This repository is an engineering checkpoint. The native and browser consoles share local preferences. The package checks cover the settings payload and Windows engineering entry points. Local incident decisions and queued reports have regression coverage. The enrollment and durable identity checkpoint (B03) passed engineering tests, including packaged replay. The work below includes physical pairing and release qualification on both Windows hosts.
 
-| Area | Required evidence |
-| --- | --- |
-| Windows lifetime | Signed service installation, startup before login, dedicated identity, an authenticated user-session bridge, logout survival and automatic restoration after sign-in or restart |
-| Connectivity | Independent authenticated entry points, fresh pairing, discovery, SSH transport, verified physical routing in both directions and no wrong-target effects |
-| Continuity | Durable jobs, cancellation, safe catalog upgrades, partition conflict handling, external rollback detection, operator reconciliation and no duplicated effects |
-| Recovery | Independent watchdog, maintenance controls, offline recovery decisions, bounded repairs and verified restoration after single, simultaneous and intermittent failures |
-| Integrations | Real notification delivery and replies, browser automation in Chrome and Firefox, and verified application and media workflows on each host |
-| Control Center | Live integrated status, keyboard and screen-reader checks, scaling, actionable errors, operator walkthrough, support export and load measurements |
-| Distribution | Dependency inventory and redistribution rights, signed manifest and installer, clean install, interruptions, repeated reboots, update, repair, removal and offline rollback on both PCs |
+## Identity, setup and lifecycle
 
-## Evidence standard
+- [ ] **B04** — Unify installer and console configuration. Verify nonsecret export and import, safe edits, credential references, last-good recovery, reconnect notices and recovery instructions saved with each incident.
+- [ ] **B05** — Protect writes across providers. Persist claims before dispatch, fence old writers, reconcile uncertain outcomes and detect restored history.
+- [ ] **C01** — Build a self-contained Windows installer. Validate prerequisites, register the service and prove independent startup in either install order.
+- [ ] **C02** — Verify installed service startup before sign-in, controlled stop, reboot, fault and restart on both hosts. Exercise missing peer, internet loss and logout.
+- [ ] **C03** — Restore the intended standard-user bridge after login, crashes and user switching. Check lock, unlock, logout, wrong-session rejection and a harmless real desktop action without stealing focus.
+- [ ] **C04** — Implement signed updates, interrupted setup recovery, repair, offline rollback and removal. Preserve settings, owner data and newer edits.
+- [ ] **C05** — Provide native rehearsal with isolated copies, diffs, hashes, target rechecks, verified recovery and clear treatment of live-only effects.
 
-Record the exact source tree and build inputs, environment, expected result, observed result and any skipped checks. Keep raw diagnostics private. Repeat affected tests after corrections. A simulated role is useful for regression tests but cannot qualify a physical route. Release review and deployment authorization are separate decisions.
+## Capabilities, routing and continuity
+
+- [ ] **D01** — Qualify both MCP profiles and discovery methods. Verify handshake, ranked ready search, pagination, schema revisions, explicit write mode and actionable diagnostics.
+- [ ] **D02** — Complete local toolbox management. Verify SQLite WAL, FTS5 rebuilds, definition editing, reversible disablement, transactional imports and recovery.
+- [ ] **D03** — Add persistent jobs, bounded queues, progress, cancellation and worker recovery. Prove that jobs and retries preserve responsiveness and avoid repeating effects.
+- [ ] **D04** — Qualify supported native file, process, service, network, development and media workflows with observable effects and recovery.
+- [ ] **D05** — Qualify Chrome and Firefox in managed and signed-in sessions, including navigation, scoped reads, input, transfers, recording, replay and stale references.
+- [ ] **D06** — Qualify OBS scene, stream and recording controls on isolated targets with verified outcomes.
+- [ ] **D07** — Qualify Photoshop document and layer operations, undo, export and controlled script execution on disposable work.
+- [ ] **D08** — Qualify VTube Studio expressions, hotkeys and model operations, including reconnection.
+- [ ] **D09** — Qualify the optional assistant capability using synthetic data. Verify scoped storage, revisions, redaction and receipt recovery.
+- [ ] **E01** — Verify two independent authenticated entry points under the intended service identity. Check scope, resource, physical destination and independent failure without changing live routes.
+- [ ] **E02** — Prove authenticated discovery, pairing and SSH reconnect in either install order. Exercise address changes and prioritize heartbeat and catalog traffic during transfers.
+- [ ] **E03** — Verify local and peer targets from both entry points, second-hop rejection and target continuity during a client switch mid-write.
+- [ ] **F01** — Reconcile catalog changes across partitions. Merge independent edits, quarantine conflicts, preserve deletions and keep readiness local.
+- [ ] **F02** — Prove exclusive ownership across nodes after late replies, disconnects, restarts, concurrent claims and cancellations.
+
+## Recovery, handoff and Control Center
+
+- [ ] **G01** — Establish independent supervision with timestamped checks, a single lease and maintenance and stop controls.
+- [ ] **G02** — Persist operator incident decisions across disconnects and restores. Verify stale decisions, conflicting actions, held incidents and lost acknowledgments.
+- [ ] **G03** — Qualify an offline recovery model with bounded execution, typed recommendations, timeout handling and independent supervisor authorization.
+- [ ] **G04** — Bound repairs to the verified failed layer and three attempts per service per ten minutes across restarts. Honor stops, maintenance and holds.
+- [ ] **G05** — Verify one signed offline reinstall per incident for proven damage, trusted inputs, state preservation and a bounded rollback.
+- [ ] **G06** — Reconcile queued incident reports after reconnect. Record elapsed time, attempted and skipped actions, outcomes and remaining dependencies.
+- [ ] **G07** — Qualify a demand-start, health-and-receipt-only Netcat standby with owner controls, bounded expiry and closure verified at both ends.
+- [ ] **H04** — Prove durable task handoff on disposable WeKan work, including interrupted delivery, exclusive ownership, cancellation, resumption and reconciliation.
+- [ ] **I01** — Complete Control Center status, decisions, toolbox editing, maintenance, updates, rollback, repair progress and redacted support export while public routes are unavailable.
+- [ ] **I02** — Verify keyboard access, Narrator, high contrast, reduced motion, 100/150/200% scaling and focus behavior on both PCs. Observe an unfamiliar user complete setup and recovery.
+
+## Named acceptance checks
+
+- [ ] **AC1** — Verify authentication, scope and physical destination on both entry points, including invalid, expired, revoked and wrong-resource rejection.
+- [ ] **AC2** — Verify equivalent owner authority across clients, routes and profiles and enforce read-only behavior.
+- [ ] **AC3** — Verify Windows-authorized file operations across drives, including OS denial and preservation of unrelated files.
+- [ ] **AC4** — Run the 40-case focused browser-read matrix and advanced workflows on both browsers, session types and hosts.
+- [ ] **AC5** — Confirm a single diagnostic reports the machine, observation age, specific reason and a useful next step without exposing sensitive data.
+- [ ] **AC6** — Invalidate readiness on session, version, application or dependency changes and require a fresh successful probe.
+- [ ] **NC1** — Independently verify standby stays stopped at cold boot, login and idle.
+- [ ] **NC2** — Exercise authorized isolated failover in both directions with authenticated health records and general command execution unavailable.
+- [ ] **NC3** — Verify discovery loss, intentional stops, maintenance and stale triggers leave standby inactive.
+- [ ] **NC4** — Under simultaneous failures, verify one active session per host, no duplicate repair and continued local operation.
+- [ ] **NC5** — Reject wrong-peer, replayed, expired and invalid records. Verify local Stop and confirmed holds close the active window.
+- [ ] **NC6** — Verify actual closure across monitor stalls, partitions, suspend, resume, reboot and link changes, including closure after three verified healthy SSH checks.
+
+## Qualification and rollout
+
+- [ ] **J00** — Keep release withheld until J01–J06 and all 12 named checks pass, independent review is complete and release defects are resolved.
+- [ ] **J01** — Freeze and sign one candidate. Verify provenance, runtime redistribution, SBOM, dependency licenses, exact installer contents and identical payloads.
+- [ ] **J02** — Prove independent clean Windows installation and operation on both hosts before pairing, with varied names, paths and install order.
+- [ ] **J03** — Qualify lifecycle, recovery, signed upgrades, rollback and removal. Reconcile files, processes, services, tasks and registry state.
+- [ ] **J04** — Measure the 20 efficiency workflows on both routes and interface sizes. Record success, target, latency, calls, bytes, retries, interference and actual tokens where available.
+- [ ] **J05** — Confirm offline model targets, then grade blind cases on both hosts for correct decisions, valid requests, memory, latency and verified safe recovery.
+- [ ] **J06** — Independently reproduce qualification and the setup, configuration, diagnostics, recovery and removal guides from the final candidate.
+- [ ] **K01** — Obtain separate live rollout authorization for an exact signed candidate, risk review, rollback plan, schedule and owner walkthrough.
+- [ ] **K02** — Activate one host at a time. Verify the signed build, recovery readiness, routing, user bridge, incident decisions and idle standby before proceeding.
+- [ ] **K03** — Observe normal workloads, collect walkthrough results and close regressions. Record support ownership, update and recovery procedures and retained evidence.
+
+Keep the exact source and build identities with qualification records. Repeat affected checks after changes. Keep raw diagnostics private.
