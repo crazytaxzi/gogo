@@ -6,6 +6,7 @@ param(
 )
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
+. (Join-Path $PSScriptRoot 'VerificationPayload.ps1')
 $nonce=[Guid]::NewGuid().ToString('N')
 $run=Join-Path $root "refuse\service\$nonce"
 $pipe="Sentionce-Test-$nonce"
@@ -201,12 +202,21 @@ try {
         dotnet build $project -c Release --artifacts-path $run --configfile $config --disable-build-servers -v:q "-p:NodeRuntime=$NodeRuntime" -p:UseSharedCompilation=false
         if($LASTEXITCODE){throw 'Offline service build failed'}
         $Executable=Join-Path $run 'bin\Service\release\Sentionce.Service.exe'
+        $folder=Split-Path $Executable -Parent
+        $expected=@(Get-ServicePayloadPaths) + 'Sentionce.Service.pdb'
+        $actual=@(Get-ChildItem -LiteralPath $folder -Recurse -File -Force | ForEach-Object {
+            $_.FullName.Substring($folder.Length+1).Replace('\','/')
+        })
+        $diff=Compare-Object $expected $actual -CaseSensitive
+        if($diff){throw "Unexpected service payload difference $($diff.InputObject)"}
         Test-ServiceStop
         # Only this invocation's disposable build can be changed.
-        $module=Join-Path (Split-Path $Executable -Parent) 'src\peer.mjs'
-        Move-Item -LiteralPath $module -Destination "$module.hidden"
-        try { Test-Rejected Atlas-7 $state 'MISSING_PAYLOAD' }
-        finally { Move-Item -LiteralPath "$module.hidden" -Destination $module }
+        foreach($name in 'peer','job-worker','jobs'){
+            $module=Join-Path $folder "src/$name.mjs"
+            Move-Item -LiteralPath $module -Destination "$module.hidden"
+            try { Test-Rejected Atlas-7 $state 'MISSING_PAYLOAD' }
+            finally { Move-Item -LiteralPath "$module.hidden" -Destination $module }
+        }
     }
     $Executable=(Get-Item -LiteralPath $Executable).FullName
     Write-Output "Executable $Executable"

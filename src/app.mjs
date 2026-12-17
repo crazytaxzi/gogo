@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { Catalog } from './catalog.mjs'
 import { Incidents } from './incidents.mjs'
+import { Jobs, JobSchedulerFault, jobIdPattern } from './jobs.mjs'
 import { Operations, resolveTarget } from './operations.mjs'
 import { validId, validPeer } from './settings.mjs'
 import { createProtocol } from './protocol.mjs'
@@ -25,6 +26,22 @@ const offset = {type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER}
 const io = new Map(tools.map(tool=>[tool.id,tool]))
 const id = {...string,maxLength:160,pattern:'^(?!(?:remote|host)\\.)[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$'}
 const expectedRevision = {...string,pattern:'^[a-f0-9]{64}$'}
+const localOwner = 'local-owner'
+const jobControlLimit = 8
+const jobId = {...string,pattern:jobIdPattern}
+const jobName = /^job\.(submit|status|cancel)(?:_[1-9][0-9]*)?$/
+const localJob = Symbol('localJob')
+const jobDefinitions = [
+  {handler:'job.submit',title:'Submit hash job',description:'Queue a local file hash at the selected tool revision.',
+    readOnly:false,inputSchema:shape({ref:{...string,maxLength:167},expectedRevision,
+      args:shape({path:io.get('file.hash').inputSchema.properties.path})})},
+  {handler:'job.status',title:'Get job status',description:'Read a local job’s progress, result or failure.',
+    readOnly:true,inputSchema:shape({jobId})},
+  {handler:'job.cancel',title:'Cancel job',description:'Request cancellation of a local job.',
+    readOnly:false,inputSchema:shape({jobId})}
+]
+const jobTools = new Map(jobDefinitions.map(tool=>[tool.handler,{...tool,id:tool.handler,
+  revision:createHash('sha256').update(JSON.stringify(tool)).digest('hex')}]))
 const definition = {id,title:{...string,maxLength:256},description:{...string,maxLength:8192},
   handler:{type:'string',enum:[...io.keys()]}, tags:{type:'array',items:{...string,maxLength:80},maxItems:64}}
 const required = ['id','title','description','handler']
@@ -36,19 +53,30 @@ const manifestImport = {id:'catalog.import',title:'Import catalog enablement',
 const importTool = {...manifestImport,readOnly:false}
 const importRow = {...manifestImport,enabled:true,deleted:false,conflict:false,
   revision:createHash('sha256').update(JSON.stringify(manifestImport)).digest('hex')}
-const importWords = [importRow.id,importRow.title,importRow.description].join(' ').toLowerCase().match(/[\p{L}\p{N}]+/gu)
+function jobRows(catalog) {
+  return [...jobTools.values()].map(tool=>{
+    let id=tool.id
+    for (let suffix=2;catalog.get(id);suffix++) id=tool.id+'_'+suffix
+    const {readOnly,...fields}=tool
+    return {...fields,id,enabled:true,deleted:false,conflict:false,[localJob]:true}
+  })
+}
 
-function catalogRows(catalog) {
-  const rows=catalog.list()
-  if (catalog.get(importRow.id)) return rows
-  const index=rows.findIndex(row=>row.id>importRow.id)
-  rows.splice(index===-1?rows.length:index,0,structuredClone(importRow))
+function localRows(catalog) {
+  const rows=jobRows(catalog)
+  if (!catalog.get(importRow.id)) rows.push(importRow)
   return rows
 }
 
-function matchesImport(query) {
+function catalogRows(catalog) {
+  return [...catalog.list(),...structuredClone(localRows(catalog))].sort((a,b)=>a.id<b.id?-1:1)
+}
+
+function matchesLocal(row,query) {
   const terms=query.toLowerCase().match(/[\p{L}\p{N}]+/gu)
-  return terms?.every(term=>importWords.some(word=>word.startsWith(term)))
+  const words=[row.id,row.handler,row.title,row.description,row[localJob]?'jobs':'']
+    .join(' ').toLowerCase().match(/[\p{L}\p{N}]+/gu)
+  return terms?.every(term=>words.some(word=>word.startsWith(term)))
 }
 
 function bindDefinition(fields) {
@@ -95,13 +123,17 @@ async function desktopObservation(readStatus) {
   return {status:'unknown'}
 }
 
-function management(verifiedStatus,incidents,desktopStatus) {
+function management(verifiedStatus,incidents,desktopStatus,schedulerStatus) {
   const entries = new Map()
   function add(id,title,description,readOnly,inputSchema,invoke) {
     entries.set(id,{id,title,description,handler:id,readOnly,inputSchema,invoke})
   }
   add('mcp.heart','Service health','Read the latest local supervisor observation and incident.',true,
-    shape({}),async()=>({desktop:await desktopObservation(desktopStatus),...incidents.current()}))
+    shape({}),async()=>{
+      const desktop=await desktopObservation(desktopStatus)
+      const jobs=schedulerStatus()
+      return {desktop,...incidents.current(),...(jobs.state==='blocked' && {jobs})}
+    })
   add('incident.decide','Record incident decision','Respond to a current incident revision.',false,
     shape({incidentId:string,revision:{type:'integer',minimum:1,maximum:Number.MAX_SAFE_INTEGER},
       decision:{type:'string',enum:['hold','help','release']}}),args=>{
@@ -208,6 +240,10 @@ function modeFor(compact,name,params) {
 // Persist definitive refusals as outcomes. Unexpected exceptions retain an uncertain claim.
 const managementRefusals = new Set(['STALE_DECISION','INVALID_DECISION','STALE_REVISION','INVALID_DEFINITION',
   'INVALID_CHOICE','NO_CONFLICT','CONFLICT','DELETED','INVALID_INPUT','INVALID_MANIFEST','MANIFEST_TOO_LARGE'])
+const jobRefusals = new Set(['STALE_REVISION','TOOL_NOT_FOUND','TOOL_DISABLED','CONFLICT','JOB_UNSUPPORTED',
+  'JOB_QUEUE_FULL','JOB_NOT_FOUND','TARGET_MISMATCH','INVALID_INPUT','INVALID_REFERENCE','PEER_UNAVAILABLE',
+  'PROTECTED_STATE','JOB_SCHEDULER_DISCONTINUITY','JOB_SCHEDULER_UNAVAILABLE','UNSAFE_STATE',
+  'JOB_ALIAS_CHANGED','JOB_STORE_BUSY'])
 
 // All catalog snapshots contain the initial built-ins, even after edits and deletion.
 // Treat every history as untrusted, including earlier versions of deleted entries.
@@ -234,21 +270,30 @@ function verifyCatalog(packet,handlers,internal) {
 
 export function createApp(options) {
   check(record(options) && Reflect.ownKeys(options).every(key=>
-    ['machine','stateDir','compact','desktopStatus','peerMachine','writeWitnessPath'].includes(key)),'INVALID_CONFIG')
+    ['machine','stateDir','compact','desktopStatus','peerMachine','writeWitnessPath','startJobs'].includes(key)),'INVALID_CONFIG')
   check(options.desktopStatus===undefined || typeof options.desktopStatus==='function','INVALID_CONFIG')
+  check(options.startJobs===undefined || typeof options.startJobs==='boolean','INVALID_CONFIG')
   const {machine,stateDir} = options
   check(validId(machine) && (options.compact===undefined || typeof options.compact==='boolean') &&
     (options.peerMachine===undefined || validPeer(machine,options.peerMachine)) &&
     typeof stateDir==='string' && isAbsolute(stateDir) && !stateDir.includes('\0'),'INVALID_CONFIG')
   const stores = []
-  let peer,candidate,lastLinkStatus
+  let peer,candidate,lastLinkStatus,jobs,shutdown
+  let pendingJobControls=0, jobControlTail=Promise.resolve()
   function close() {
+    if (shutdown) return shutdown
     candidate?.close()
     peer?.close()
-    while (stores.length) stores.pop().close()
+    function finish() {
+      const stopped=jobs?.close() ?? Promise.resolve()
+      while (stores.length) stores.pop().close()
+      return stopped
+    }
+    shutdown=pendingJobControls?jobControlTail.then(finish):finish()
+    return shutdown
   }
   try {
-    const {incidents,operations,internal,handlers,catalog,assertPresent,protectedPath,witness,settings} =
+    const {incidents,operations,operationsFile,internal,handlers,catalog,assertPresent,protectedPath,protectedFiles,witness,settings} =
       openState(stateDir,machine,(path,claims)=>{
         const incidents = new Incidents(path('incidents'),machine)
         stores.push(incidents)
@@ -257,7 +302,7 @@ export function createApp(options) {
         const internal = management(operationId=>{
           if (!operations.status(operationId) && !claims.has(operationId) && !claims.digest(operationId)) return null
           return claims.inspect(operationId,operations).receipt
-        },incidents,options.desktopStatus)
+        },incidents,options.desktopStatus,()=>jobs.schedulerStatus())
         const handlers = new Map([...io,...internal])
         const catalog = new Catalog(path('catalog'),machine,[...handlers.keys()])
         stores.push(catalog)
@@ -268,7 +313,7 @@ export function createApp(options) {
             if (error.code!=='STALE_REVISION' || !catalog.get(id)) throw error
           }
         }
-        return {incidents,operations,internal,handlers,catalog}
+        return {incidents,operations,operationsFile:path('operations'),internal,handlers,catalog}
       },options.writeWitnessPath)
 
     stores.push(witness)
@@ -327,6 +372,7 @@ export function createApp(options) {
 
     function verifyEffect(intent,digest) {
       const verify=(value,mac)=>witness.verify(digest,value,mac)
+      if (jobTools.has(intent.handler)) return jobs.receipt(digest,verify)
       if (intent.handler.startsWith('catalog.')) return catalog.receipt(digest,verify)
       if (intent.handler.startsWith('file.')) return filePostcondition(intent)
       if (intent.handler==='incident.decide') return incidents.receipt(digest,verify)
@@ -335,6 +381,7 @@ export function createApp(options) {
     let enrollment
     function trustedEnrollment() {
       check(stores.length,'CLOSED')
+      witness.assertWritable()
       if (!enrollment) {
         const {openEnrollment}=createRequire(import.meta.url)('./enrollment.mjs')
         enrollment=openEnrollment(stateDir,machine,assertPresent)
@@ -363,6 +410,7 @@ export function createApp(options) {
           health:()=>{ guard(); return {machine,state:incidents.current().state} },
           snapshot:()=>{ guard(); return catalog.exportChanges() },
           merge:packet=>commit(()=>{
+            witness.assertWritable()
             verifyCatalog(packet,handlers,internal)
             return catalog.merge(packet)
           })
@@ -379,6 +427,7 @@ export function createApp(options) {
 
     function implementation(row) {
       if (row===importRow) return importTool
+      if (row[localJob]) return jobTools.get(row.handler)
       const handler = handlers.get(row.handler)
       check(handler && (row.id===row.handler ||
         (!internal.has(row.id) && !internal.has(row.handler))),'INVALID_DEFINITION')
@@ -389,12 +438,12 @@ export function createApp(options) {
         revision:row.revision,readOnly:implementation(row).readOnly}
     }
     function assertAvailable() {
-      check(stores.length,'CLOSED')
+      check(stores.length && !shutdown,'CLOSED')
       assertPresent()
     }
     function eligible(id,revision) {
       const stored=catalog.get(id)
-      const row=stored ?? (id===importRow.id?importRow:null)
+      const row=stored ?? (id===importRow.id?importRow:jobName.test(id)?jobRows(catalog).find(row=>row.id===id):null)
       if (revision!==undefined) check(row?.revision===revision,'STALE_REVISION')
       check(row && !row.deleted,'TOOL_NOT_FOUND')
       check(!row.conflict,'CONFLICT')
@@ -410,6 +459,7 @@ export function createApp(options) {
     async function invokeRead(tool,args) {
       check(tool.readOnly,'READ_ONLY_REQUIRED')
       checkToolArgs(tool,args)
+      if (tool.id==='job.status') return {...jobs.status(args.jobId,localOwner),controls:jobControls()}
       const result=await tool.invoke(args,internal.has(tool.id)?catalog:{protectedPath})
       return tool.id==='system.info'?{...result,machine}:result
     }
@@ -418,6 +468,31 @@ export function createApp(options) {
       // A pre-existing tool or tombstone keeps its catalog ID. The shortcut is
       // local and stays outside the graph exchanged with other installations.
       check(!protectedIds.has(id) && (id!==importRow.id || catalog.get(id)),'PROTECTED_TOOL')
+      if (jobName.test(id) && !catalog.get(id))
+        check(!jobRows(catalog).some(row=>row.id===id),'PROTECTED_TOOL')
+    }
+    function jobControls() {
+      return Object.fromEntries(jobRows(catalog).map(({id,handler})=>[handler.slice(4),'host.'+id]))
+    }
+    function jobTarget(id,revision) {
+      const row=eligible(id,revision)
+      const tool=implementation(row)
+      check(tool.id==='file.hash' && tool.readOnly && isDeepStrictEqual(row.inputSchema,tool.inputSchema),'JOB_UNSUPPORTED')
+      return tool
+    }
+    function submitJob({ref,expectedRevision,args}) {
+      const {id,target}=resolveTarget(machine,ref,getPeerId())
+      check(target===machine,'TARGET_MISMATCH')
+      const tool=jobTarget(id,expectedRevision)
+      checkToolArgs(tool,args)
+      return jobs.submit({owner:localOwner,target,tool:id,revision:expectedRevision,handler:tool.id,args})
+    }
+    function queueJobControl(write) {
+      check(pendingJobControls<jobControlLimit,'JOB_CONTROL_BUSY')
+      pendingJobControls++
+      const current=jobControlTail.then(write).finally(()=>{pendingJobControls--})
+      jobControlTail=current.then(()=>{},()=>{})
+      return current
     }
     const toolbox={
       handlers() {
@@ -473,8 +548,8 @@ export function createApp(options) {
         const {query,limit:windowSize=searchLimit,offset=0} = params
         check(offset<=windowSize)
         const rows = offset===windowSize ? [] : catalog.search(query,windowSize)
-        if (offset<windowSize && rows.length<windowSize && matchesImport(query) && !catalog.get(importRow.id))
-          rows.push(importRow)
+        if (offset<windowSize && rows.length<windowSize)
+          rows.push(...localRows(catalog).filter(row=>matchesLocal(row,query)).slice(0,windowSize-rows.length))
         const fetchMatches=rows.slice(offset)
         const result = {machine,matches:fetchMatches.map(match)}
         if (!fitsResponse) return result
@@ -495,19 +570,26 @@ export function createApp(options) {
         return {machine:target,state,lastSeen,connected,synced}
       }
       const args = params.args??{}
-      const request = {operationId:params.operationId,owner:'local-owner',target,tool:id,args}
+      const request = {operationId:params.operationId,owner:localOwner,target,tool:id,args}
       if (mode==='run' && (operations.status(request.operationId) || witness.digest(request.operationId) || witness.has(request.operationId)))
         return replay(request)
       const row=eligible(id)
       const tool = implementation(row)
+      const jobControl=!!row[localJob]
+      if (!jobControl && jobName.test(id) && (Object.hasOwn(args,'jobId') || Object.hasOwn(args,'ref')))
+        check(false,'JOB_ALIAS_CHANGED')
       const taggedImport=tool.id==='catalog.edit' && Object.hasOwn(args,'action')
       const importing=row===importRow || taggedImport
       const managementWrite=importing || internal.has(id)
       const invoke = (input,context) => {
+        if (jobControl) check(!catalog.get(id),'JOB_ALIAS_CHANGED')
+        if (tool.id==='job.submit') return submitJob(input)
+        if (tool.id==='job.cancel') return jobs.cancel(input.jobId,localOwner)
         if (importing) return catalog.applyEditorManifest(input.manifest,input.expectedRevision,protectedIds)
         return tool.invoke(input,internal.has(id)?catalog:context)
       }
       if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],
+        ...(jobControl && {controls:jobControls()}),
         ...(tool.id==='catalog.edit' && {description:row.description+' Also apply reviewed manifest enablement.'}),
         inputSchema:structuredClone(tool.id==='catalog.edit'?
           {type:'object',oneOf:[tool.inputSchema,taggedImportInput]}:tool.inputSchema)}
@@ -523,29 +605,38 @@ export function createApp(options) {
       check(!tool.readOnly,'WRITE_REQUIRED')
       if (taggedImport) validate(args,taggedImportInput)
       else checkToolArgs(tool,args)
-      const claim = {...request,revision:row.revision}
-      const digest=operations.digest(claim)
-      const createdAt=witness.reserve(claim,tool.id,operations,()=>filePrecondition(tool.id,args))
-      if (!createdAt) return replay(request)
-      let recoveryIntent
-      const outcome = await operations.execute(claim,async input=>{
-        try {
-          const value=await witness.dispatch(request.operationId,operations,intent=>{
-            if (input.path && isAbsolute(input.path)) check(!protectedPath(input.path),'PROTECTED_STATE')
-            const provider=tool.id.startsWith('catalog.')?catalog:tool.id==='incident.decide'?incidents:null
-            if (intent.handler==='file.recover') recoveryIntent=intent
-            const apply=()=>invoke(input,intent)
-            return provider?provider.withClaim(digest,result=>witness.sign(digest,result),apply):apply()
-          })
-          return {value}
-        }
-        catch (error) {
-          if (!(error instanceof FileGuardRefusal) && !(managementWrite && managementRefusals.has(error.code))) throw error
-          return {declined:error.code}
-        }
-      },(value,at)=>sealOutcome(request.operationId,digest,value,at,recoveryIntent),createdAt)
-      check(!outcome.declined,outcome.declined)
-      return outcome.value
+      async function write() {
+        const claim = {...request,revision:row.revision}
+        const digest=operations.digest(claim)
+        const createdAt=witness.reserve(claim,tool.id,operations,()=>filePrecondition(tool.id,args))
+        if (!createdAt) return replay(request)
+        let recoveryIntent
+        const outcome = await operations.execute(claim,async input=>{
+          try {
+            const value=await witness.dispatch(request.operationId,operations,intent=>{
+              if (input.path && isAbsolute(input.path)) check(!protectedPath(input.path),'PROTECTED_STATE')
+              const provider=jobControl?jobs:tool.id.startsWith('catalog.')?catalog:tool.id==='incident.decide'?incidents:null
+              if (intent.handler==='file.recover') recoveryIntent=intent
+              const apply=()=>invoke(input,intent)
+              return provider?provider.withClaim(digest,result=>witness.sign(digest,result),apply):apply()
+            })
+            return {value}
+          }
+          catch (error) {
+            if (!(error instanceof FileGuardRefusal) && !(managementWrite && managementRefusals.has(error.code)) &&
+              !(jobControl && jobRefusals.has(error.code))) throw error
+            return {declined:error.code}
+          }
+        },(value,at)=>sealOutcome(request.operationId,digest,value,at,recoveryIntent),createdAt)
+        check(!outcome.declined,outcome.declined)
+        return outcome.value
+      }
+      return jobControl?queueJobControl(write):write()
+    }
+    jobs=new Jobs(operationsFile,machine,{protectedFiles,assertPresent,authorize:({tool,revision})=>jobTarget(tool,revision)})
+    if (options.startJobs!==false) {
+      try { jobs.start() }
+      catch (error) { if (!(error instanceof JobSchedulerFault)) throw error }
     }
     return {
       dispatch,attachPeer,settings,toolbox,close,fenceWriter:()=>witness.fence(operations),

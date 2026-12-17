@@ -78,7 +78,25 @@ Prefix the following IDs with `host.` for calls. Always fetch the current schema
 | `catalog.enable`, `catalog.disable`, `catalog.delete` | Require `id` and `expectedRevision`. Disabled entries remain visible to catalog inspection. |
 | `catalog.resolve` | Supply `id`, current `expectedRevision` and selected branch revision as `choice`. Check the chosen branch for deletion before resolving. |
 | `incident.decide` | Supply current `incidentId`, integer `revision` and `decision` of `hold`, `help` or `release`. Refresh on a stale decision. |
+| `job.submit`, `job.status`, `job.cancel` | Submit, inspect and cancel a local queued file hash. See the [job workflow](#local-hash-jobs). |
 | `operation.status` | Look up a mutation by `operationId`. The status view omits the original arguments and result payload. |
+
+## Local hash jobs
+
+Use a disposable regular file. Start the worker and initialize the legacy session as shown above. Describe the enabled local hash tool to obtain its current `revision`. The submit and cancel controls use run mode, each with a distinct operation ID. Read status with the returned job ID.
+
+```jsonl
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"capabilities.describe","arguments":{"ref":"host.file.hash"}}}
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"capabilities.run","arguments":{"ref":"host.job.submit","target":"Node-A","operationId":"hash-submit-1","args":{"ref":"host.file.hash","expectedRevision":"REPLACE_WITH_HASH_TOOL_REVISION","args":{"path":"C:\\scratch\\fixture.txt"}}}}}
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.job.status","args":{"jobId":"REPLACE_WITH_JOB_ID"}}}}
+{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"capabilities.run","arguments":{"ref":"host.job.cancel","target":"Node-A","operationId":"hash-cancel-1","args":{"jobId":"REPLACE_WITH_JOB_ID"}}}}
+```
+
+Substitute the revision, the returned job ID and an absolute path on the worker's filesystem. For compact mode, use `capabilities.define` with explicit `mode` values `describe`, `run` or `read`. For modern MCP, include the per-request `params._meta` shown above. If a local catalog definition already occupies a job control name, search for the built-in control by title and use its discoverable suffixed reference. Descriptions and job status expose the actual references under `controls`.
+
+Submit returns the initial queued status. Poll status for `state`, `progress` and the terminal `result` or `error`. Cancellation of a queued job takes effect immediately. A running job may report `CANCELLING` until its worker exits. If the job finished first, cancel returns the existing terminal status. Retry an interrupted submit or cancel using the same original reference, target, operation ID and arguments. A replay returns the original receipt. Read job status to see current progress. `JOB_QUEUE_FULL` records a refusal because the active-job queue was full. `JOB_STORE_BUSY` records a refusal when contention prevents the job database from beginning its write transaction. After a confirmed refusal, wait for capacity or contention to clear and use a new operation ID for the new attempt. `JOB_CONTROL_BUSY` occurs before a claim, so the same ID can be retried. If the reply was lost or the outcome is uncertain, keep the original ID and follow [write safety](WriteSafety.md).
+
+Jobs run only on the accepting installation. The queued workload is limited to the local read-only file hash handler, including an eligible alias. It rechecks the pinned revision before each attempt, uses at most two concurrent workers and admits at most eight active jobs. A file may be up to 16 GiB. Each attempt has a 120-second deadline, with termination dependent on filesystem I/O returning. See [job states, restart behavior and retention](Jobs.md). If `host.mcp.heart` reports `jobs.state: "blocked"`, see [scheduler recovery](Jobs.md#scheduler-unavailable).
 
 ## Desktop field on local health reads
 

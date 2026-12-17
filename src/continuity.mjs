@@ -2,6 +2,7 @@ import { randomUUID, randomBytes, createCipheriv, createDecipheriv, createHash, 
 import { lstatSync, mkdirSync, realpathSync, openSync, closeSync } from 'node:fs'
 import { join, relative, isAbsolute, dirname, basename, sep } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { jobSchedulerPath } from './jobs.mjs'
 
 const required = {
   incidents:['supervisor','journal','outbox'],
@@ -84,6 +85,8 @@ export function openState(stateDir,machine,initialize,writeWitnessPath) {
     const stat = inspect(file)
     check(!stat || (stat.isFile() && owned(stat) && stat.nlink===1n),'UNSAFE_STATE')
   }
+  // The scheduler validates its auxiliary lock separately. Keep all its paths protected.
+  files.push(...suffixes.map(suffix=>jobSchedulerPath(path('operations'))+suffix))
   const marker = path('continuity')
   const ids = new Map()
   const fileId = file=>identity(inspect(file))
@@ -198,6 +201,7 @@ export function openState(stateDir,machine,initialize,writeWitnessPath) {
     const providerMac=(digest,result)=>createHmac('sha256',binding.key)
       .update(canonical(['provider receipt v1',digest,result])).digest('hex')
     const witness = {
+      assertWritable:guard,
       sign:providerMac,
       verify:(digest,result,mac)=>typeof mac==='string' && /^[a-f0-9]{64}$/.test(mac) &&
         timingSafeEqual(Buffer.from(mac,'hex'),Buffer.from(providerMac(digest,result),'hex')),
@@ -256,7 +260,7 @@ export function openState(stateDir,machine,initialize,writeWitnessPath) {
     }
     db.exec('COMMIT')
     assertPresent()
-    return {...result,assertPresent,protectedPath,witness,settings}
+    return {...result,assertPresent,protectedPath,protectedFiles:[...files],witness,settings}
   } catch (error) {
     external?.close()
     db?.close()

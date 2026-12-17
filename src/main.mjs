@@ -45,7 +45,7 @@ function options() {
   const {values,tokens} = parseArgs({tokens:true, options:{
     machine:{type:'string'}, state:{type:'string'}, compact:{type:'boolean'},
     setup:{type:'boolean'}, config:{type:'string'}, recovery:{type:'string'}, preview:{type:'boolean'},
-    'review-recovery':{type:'boolean'}, 'write-witness':{type:'string'}
+    'review-recovery':{type:'boolean'}, 'write-witness':{type:'string'}, 'no-jobs':{type:'boolean'}
   }})
   if (tokens.length !== Object.keys(values).length)
     throw Object.assign(new Error('Duplicate argument'), {code:'INVALID_CONFIG'})
@@ -109,30 +109,41 @@ async function* frames(input) {
 
 async function serve(app) {
   const decoder = new TextDecoder('utf-8',{fatal:true})
-  for await (const frame of frames(process.stdin)) {
-    let message, response
-    try {
-      if (!frame) throw new RangeError()
-      message = JSON.parse(decoder.decode(frame))
-    } catch {
-      response = {jsonrpc:'2.0',id:null,error:{code:-32700,message:frame?'Parse error':'Frame too large'}}
+  let stopping=false
+  const stop=()=>{stopping=true;process.stdin.destroy()}
+  process.once('SIGINT',stop)
+  process.once('SIGTERM',stop)
+  try {
+    for await (const frame of frames(process.stdin)) {
+      let message, response
+      try {
+        if (!frame) throw new RangeError()
+        message = JSON.parse(decoder.decode(frame))
+      } catch {
+        response = {jsonrpc:'2.0',id:null,error:{code:-32700,message:frame?'Parse error':'Frame too large'}}
+      }
+      response ??= await app.handle(message)
+      if (response !== undefined && !process.stdout.write(JSON.stringify(response)+'\n'))
+        await once(process.stdout,'drain')
     }
-    response ??= await app.handle(message)
-    if (response !== undefined && !process.stdout.write(JSON.stringify(response)+'\n'))
-      await once(process.stdout,'drain')
+  } catch (error) {
+    if (!stopping) throw error
+  } finally {
+    process.off('SIGINT',stop)
+    process.off('SIGTERM',stop)
   }
 }
 
 try {
   const values = options()
   const app = createApp({machine:values.machine,stateDir:values.state,compact:values.compact,desktopStatus:observer(),
-    writeWitnessPath:values['write-witness']})
+    writeWitnessPath:values['write-witness'],startJobs:!values.setup && !values['no-jobs']})
   try {
     if (values.setup) {
       const result = setup(app.settings.config,values)
       if (!process.stdout.write(JSON.stringify(result)+'\n')) await once(process.stdout,'drain')
     } else await serve(app)
-  } finally { app.close() }
+  } finally { await app.close() }
 } catch (error) {
   console.error(/^[A-Z][A-Z_0-9]*$/.test(error.code) ? error.code : 'SERVICE_ERROR')
   process.exitCode = 1

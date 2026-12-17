@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawn } from 'node:child_process'
@@ -221,12 +221,65 @@ test('peer CLI exits on a malformed authenticated LINK frame while its caller ke
   }
 })
 
-test('peer CLI exchanges real catalog updates without starting a network listener',async t=>{
-  const {a,b,stateDir} = pair(t)
+test('peer CLI exchanges catalog updates with an explicitly bound write witness',async t=>{
+  const dir = mkdtempSync(join(tmpdir(),'twin-peer-witness-'))
+  const stateDir = join(dir,'stream')
+  const writeWitnessPath = join(dir,'peer-history.sqlite')
+  let a,b
+  t.after(async()=>{
+    try { await Promise.all([a?.close(),b?.close()]) }
+    finally { rmSync(dir,{recursive:true,force:true}) }
+  })
+  const cli = fileURLToPath(new URL('../src/peer.mjs',import.meta.url))
+  const args = ['--machine','Borealis_2','--peer','Atlas-7','--state',stateDir]
+  const binding = ['--write-witness',writeWitnessPath]
+  async function oneShot(flags, message, status) {
+    const child = spawn(process.execPath,[cli,...args,...flags],{stdio:['pipe','pipe','pipe','pipe']})
+    const stopped = once(child,'close')
+    let stdout='', stderr=''
+    child.stdout.on('data',chunk=>{ stdout+=chunk })
+    child.stderr.on('data',chunk=>{ stderr+=chunk })
+    try {
+      child.stdio[3].end(JSON.stringify(message))
+      await eventually(()=>child.exitCode!==null)
+      assert.equal((await stopped)[0],status,stderr)
+      return {stdout,stderr}
+    } finally {
+      if (child.exitCode===null) child.kill()
+      await stopped
+    }
+  }
+  const registered = await oneShot([...binding,'--enroll'],{local:stream.member},0)
+  assert.deepEqual(JSON.parse(registered.stdout),{local:stream.pin})
+  const originalWitness=readFileSync(writeWitnessPath)
+  const enrollment={local:stream.member,peer:game.member,previous:null}
+  const credential={...control(stream,game),pfx:stream.pfx.toString('base64')}
+  const wrongPath=join(dir,'unbound.sqlite')
+  for (const flags of [[],['--write-witness',wrongPath]]) {
+    const refused=await oneShot([...flags,'--enroll'],enrollment,1)
+    assert.equal(refused.stdout,'')
+    assert.equal(refused.stderr.trim(),'RECONCILIATION_REQUIRED')
+  }
+  const savedWitness=join(dir,'retained.sqlite')
+  renameSync(writeWitnessPath,savedWitness)
+  const unavailable=await oneShot([...binding,'--enroll'],enrollment,1)
+  assert.equal(unavailable.stderr.trim(),'RECONCILIATION_REQUIRED')
+  assert.equal(existsSync(writeWitnessPath),false)
+  renameSync(savedWitness,writeWitnessPath)
+  const admitted=await oneShot([...binding,'--enroll'],enrollment,0)
+  assert.deepEqual(JSON.parse(admitted.stdout),{local:stream.pin,peer:game.pin})
+  const unattached=await oneShot(['--write-witness',wrongPath],credential,1)
+  assert.equal(unattached.stdout,'')
+  assert.equal(unattached.stderr.trim(),'RECONCILIATION_REQUIRED')
+  assert.deepEqual(readFileSync(writeWitnessPath),originalWitness)
+  assert.equal(existsSync(wrongPath),false)
+  assert.equal(existsSync(stateDir+'.write-witness.sqlite'),false)
+  a=createApp({machine:'Atlas-7',peerMachine:'Borealis_2',stateDir:join(dir,'game')})
+  b=createApp({machine:'Borealis_2',peerMachine:'Atlas-7',stateDir,writeWitnessPath})
+  a.enroll(game.member,stream.member,null)
   const saved = await action(a,'Atlas-7','create',definition,'save')
-  const child = spawn(process.execPath,[fileURLToPath(new URL('../src/peer.mjs',import.meta.url)),
-    '--machine','Borealis_2','--peer','Atlas-7','--state',stateDir],{stdio:['pipe','pipe','pipe','pipe']})
-  child.stdio[3].end(JSON.stringify({...control(stream,game),pfx:stream.pfx.toString('base64')}))
+  const child = spawn(process.execPath,[cli,...args,...binding],{stdio:['pipe','pipe','pipe','pipe']})
+  child.stdio[3].end(JSON.stringify(credential))
   const stopped = once(child,'close')
   let diagnostics = ''
   child.stderr.on('data',chunk=>{ diagnostics+=chunk })
@@ -234,10 +287,18 @@ test('peer CLI exchanges real catalog updates without starting a network listene
     const link = a.attachPeer({input:child.stdout,output:child.stdin,credential:control(game,stream)})
     await eventually(async()=>link.status().connected && (await list(b)).some(v=>v.revision===saved.revision))
     assert.equal((await read(a,'remote.mcp.heart')).machine,'Borealis_2')
+    b.fenceWriter()
+    const blocked = {...definition,id:'custom.blocked'}
+    await action(a,'Atlas-7','create',blocked,'after-fence')
+    await eventually(()=>!link.status().connected)
+    assert.equal((await list(b)).some(row=>row.id===blocked.id),false)
+    assert.equal((await read(b,'host.system.info')).machine,'Borealis_2')
     link.close()
     child.stdin.end()
     await eventually(()=>child.exitCode!==null)
     assert.equal((await stopped)[0],0,diagnostics)
+    assert.equal(existsSync(writeWitnessPath),true)
+    assert.equal(existsSync(stateDir+'.write-witness.sqlite'),false)
   } finally {
     if (child.exitCode===null) child.kill()
     await stopped

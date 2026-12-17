@@ -13,6 +13,8 @@
     <TwinModule Include="$(TwinSrc)\continuity.mjs" />
     <TwinModule Include="$(TwinSrc)\enrollment.mjs" />
     <TwinModule Include="$(TwinSrc)\incidents.mjs" />
+    <TwinModule Include="$(TwinSrc)\job-worker.mjs" />
+    <TwinModule Include="$(TwinSrc)\jobs.mjs" />
     <TwinModule Include="$(TwinSrc)\link.mjs" />
     <TwinModule Include="$(TwinSrc)\main.mjs" />
     <TwinModule Include="$(TwinSrc)\operations.mjs" />

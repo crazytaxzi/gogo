@@ -15,7 +15,7 @@ New-Item -ItemType Directory -Path $state | Out-Null
 node src/check.mjs --machine Node-A --state "$state"
 ```
 
-Look for `"ok":true` and `"scope":"transient-stdio"`. An initial `SUSPECT` incident can coexist with a successful worker check because the supervisor has not confirmed connectivity. The check creates disposable SQLite state. Choose a stable installation ID and use it every time you open that state directory. This probe runs locally.
+Look for `"ok":true` and `"scope":"transient-stdio"`. An initial `SUSPECT` incident can coexist with a successful worker check because the supervisor has not confirmed connectivity. The check creates disposable SQLite state. Choose a stable installation ID and use it every time you open that state directory. This probe checks local stdio. A result with `"ok":true` and `jobs.state` set to `blocked` means the worker responds but cannot schedule jobs. See [scheduler recovery](docs/Jobs.md#scheduler-unavailable).
 
 On a POSIX development host, use a private temporary directory with the same installation ID.
 
@@ -62,6 +62,7 @@ For disposable examples, stop all processes using the state directory. Remove on
 | --- | --- |
 | Catalog | Local SQLite WAL, rebuildable full-text search, revision-aware editing and testing, comment-based enablement and conflict resolution |
 | File operations | Metadata, byte ranges, hashes, directory search, native staged-file rehearsal, rollback and interrupted move recovery |
+| Local jobs | Persistent, bounded SHA-256 jobs with progress, cancellation and restart recovery on the accepting installation |
 | Continuity | Local receipts, retry conflict detection and consistency checks. An entire-machine rollback still requires independent evidence. |
 | Incident handling | Local observations, durable operator decisions and a queued outcome journal. Independent automated repair remains a release requirement. |
 | Windows | Native WPF desktop, packaged Node worker and same-identity broker. The native build requires the .NET 10 SDK and Windows Desktop Runtime. |
@@ -71,9 +72,11 @@ For disposable examples, stop all processes using the state directory. Remove on
 
 - [Architecture and state](docs/ARCHITECTURE.md) explains process lifetimes, trust boundaries and storage.
 - [MCP reference](docs/INTERFACES.md) covers both profiles, request examples, handler inputs and file recovery.
+- [Local jobs](docs/Jobs.md) explains the queue, cancellation and restart limits. Try the [job RPC examples](docs/INTERFACES.md#local-hash-jobs) with a disposable file.
 - [Local toolbox](docs/Toolbox.md) covers the catalog editor, comment-based enablement and index rebuild checks.
 - [Native file rehearsal](docs/Rehearsal.md) covers file staging, recovery and live effects.
 - [Build and verification](docs/TESTING.md) covers explicit test commands, Windows builds, replay checks and troubleshooting.
+- [Offline Windows engineering build](build/OfflinePackage.md) describes the reviewed inputs and checks for an unsigned, file-only MSI. It does not install or register a working service.
 - [Remaining work](docs/ROADMAP.md) lists the remaining work and acceptance checks.
 - [Contributing](CONTRIBUTING.md) and [security](SECURITY.md) cover change review and responsible reporting.
 

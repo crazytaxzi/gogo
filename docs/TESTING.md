@@ -16,18 +16,22 @@ $env:TEMP = $run
 $env:TMP = $run
 $tests = @(
     'app', 'catalog', 'check', 'config-web', 'console', 'desktop-status', 'enrollment', 'incidents',
-    'link', 'operations', 'peer', 'protocol', 'reconcile', 'settings',
+    'job-api', 'jobs',
+    'link', 'operations', 'owner-parity', 'peer', 'protocol', 'reconcile', 'settings',
     'toolbox-app', 'toolbox-web', 'tools', 'ui'
 ) | ForEach-Object { "test/$_.test.mjs" }
 node --test $tests
 node --test test/operations.test.mjs test/reconcile.test.mjs test/catalog.test.mjs
+node --test test/jobs.test.mjs test/job-api.test.mjs
 ```
 
-The tests use local child processes, temporary state, fault injection and loopback listeners. The Windows enrollment tests use Windows PowerShell and CNG to create disposable credentials. On Windows one POSIX permission test is expected to skip. Inspect any other skip, failure or cancellation. A zero exit status on the local suite says nothing about external accounts or real network failover.
+The tests use local child processes, temporary state, fault injection and loopback listeners. The enrollment and peer suites require Windows PowerShell and CNG to create disposable credentials. On Windows one POSIX permission test is expected to skip. Inspect any other skip, failure or cancellation. A zero exit status on the local suite says nothing about external accounts or real network failover.
 
 [Configuration and recovery](Configuration.md) covers the setup document review, explicit witness binding, and recovery boundaries. For a setup or replay fixture, use a writable local Windows directory with absolute paths. Keep the manually bound witness outside the fixture state directory and retain its latest valid history when restoring fault-injection snapshots. These checks cover ordinary local Windows paths, including spaces. UNC shares, extended-length path forms and deep Windows paths remain outside the recorded qualification.
 
 [Local toolbox](Toolbox.md) describes the index fixture, ranked comparisons and a terminated rebuild. [Native file rehearsal](Rehearsal.md) gives the Windows verifier invocation. The source checkpoint passed on two physical Windows PCs using separate NTFS fixtures with verified cleanup. Run it independently on each target and record the exact source or payload under test.
+
+The [local jobs](Jobs.md) suites exercise worker and scheduler recovery, bounded admission, cancellation, application receipt replay and foreground health reads while hashing. Run them with disposable local files and state. Installed lifecycle and remote job handoff remain separate qualification work.
 
 ## Windows desktop
 
@@ -37,7 +41,7 @@ Use Windows x64, the .NET 10 SDK with Windows Desktop support and a compatible N
 .\scripts\Verify-Desktop.ps1 -NodeRuntime (Get-Command node.exe).Source
 ```
 
-Check the 22-file ordinary desktop output inventory, including `settings.mjs` and `enrollment.mjs`, rejected QA publishing, rejected stale no-build reuse, missing-file rejection and six offscreen views. The QA proof directory contains Overview, Activity, Toolbox, Alert, Incident and Settings images. It is private test output. A render pass does not qualify keyboard navigation, display scaling, Narrator or real window close behavior.
+The ordinary desktop build contains 25 files, including the application PDB. The ordinary publish contains 24 files and omits the PDB. Both contain `jobs.mjs` and `job-worker.mjs`. The verifier also checks QA publish refusal, stale no-build reuse, missing-file rejection and six offscreen views. The QA proof directory contains Overview, Activity, Toolbox, Alert, Incident and Settings images. It is private test output. A render pass does not qualify keyboard navigation, display scaling, Narrator or real window close behavior.
 
 ## Foreground broker and receipts
 
@@ -86,12 +90,13 @@ Use PowerShell 7 with .NET 10 for the verification scripts. Compare `payload` in
 
 The default run checks waiting, an unavailable input desktop reported by a test client, unsupported frames, timeouts, replay, wrong owner, normal reconnects, monitor restart and cleanup. The optional crash check terminates only the identified disposable presence worker and verifies three replacements followed by a bounded stop. The tests require MCP health and background reads in both connected and waiting states.
 
-The Session 0 monitor, packaged stdio worker and foreground broker are exercised separately. These checks do not establish a dedicated-account service installation, unattended sign-in restoration, real screen locking, user switching, logout or cold boot.
+The Session 0 monitor, packaged stdio worker and foreground broker are exercised separately. The transient probe starts its child with `--no-jobs` so it cannot acquire the scheduler or consume a job attempt. These checks do not establish a dedicated-account service installation, unattended sign-in restoration, real screen locking, user switching, logout or cold boot.
 
 ## Diagnosing failures
 
 | Observation | Next step |
 | --- | --- |
+| Probe succeeds but `jobs.state` is `blocked` | The worker answered, but its bound scheduling lock is unavailable. Follow [scheduler recovery](Jobs.md#scheduler-unavailable). The transient probe checks the identity of a previously bound file and never takes the scheduler lock. |
 | Probe succeeds but reports `SUSPECT` | Inspect which supervisor observations are missing. A transient child cannot certify peer or Internet health. |
 | `MACHINE_MISMATCH` | Confirm the intended installation ID. Use a fresh directory for a different ID. Preserve existing state. |
 | `MISSING_PAYLOAD` | Build a clean output with all runtime modules. Avoid mixing QA and ordinary outputs. |

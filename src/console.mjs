@@ -197,11 +197,12 @@ export async function startConsole(options) {
   })
   let api,closing
   function close() {
-    return closing ??= new Promise(resolve=>{
+    return closing ??= new Promise((resolve,reject)=>{
       server.close(()=>{
-        incidents?.close()
-        app.close()
-        resolve()
+        try {
+          incidents?.close()
+          app.close().then(resolve,reject)
+        } catch (error) { reject(error) }
       })
       server.closeAllConnections()
     })

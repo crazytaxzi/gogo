@@ -8,7 +8,11 @@ This repository is an engineering checkpoint. The native and browser consoles sh
 
 **B05 source checkpoint passed.** Durable claims, authenticated receipts and writer fencing passed source verification. Packaged broker and stdio replay passed in both MCP profiles at the source checkpoint. Source tests also cover replay of verified preflight refusals and preservation of evidence after an interrupted recovery or discard. Isolated restore tests covered an older state tree with the latest witness retained and a state tree whose enrolled witness was unavailable. A coordinated rollback of both histories remains unsafe until independent retention is proven.
 
+**D01 source checkpoint passed for trusted local stdio.** Four fresh client sessions used both discovery paths and both interface sizes against one installation. The regression compares search, schemas, target and revision checks, refusal behavior, write receipts and job identity. Authenticated public route parity remains in E01, E03 and AC2.
+
 **D02 source checkpoint passed.** The local toolbox passed revision-aware edit and test, atomic comment-based enablement, invalid import rejection and interrupted index rebuild checks. Ranked FTS5 results and committed history matched after interrupted rebuilds on two Windows PCs. See [local toolbox](Toolbox.md).
+
+**D03 source checkpoint passed for local file hashing.** [Local jobs](Jobs.md) support persistent, bounded SHA-256 reads up to 16 GiB with progress and cancellation. Tests covered concurrent reads, responsive health checks, process loss, replay and failure of the scheduler lock. Direct file hashes remain synchronous. Cross-machine ownership remains in F02.
 
 **C05 source checkpoint passed for native file rehearsal.** The [file verifier](Rehearsal.md) passed independently on two physical Windows PCs with disposable NTFS fixtures and verified cleanup. The source tests also cover file staging, apply, rollback and interrupted recovery. Other provider effects remain live-only until qualified.
 
@@ -16,15 +20,13 @@ Installed qualification continues in C01 and J03. See [verification](TESTING.md)
 
 ## Identity, setup and lifecycle
 
-- [ ] **C01** — Build a self-contained Windows installer. Validate prerequisites, register the service and prove independent startup in either install order.
+- [ ] **C01** — Complete the self-contained Windows installer. The [engineering package](../build/OfflinePackage.md) covers file authoring and inspection only. Validate prerequisites, register the service and prove independent startup in either install order.
 - [ ] **C02** — Verify installed service startup before sign-in, controlled stop, reboot, fault and restart on both hosts. Exercise missing peer, internet loss and logout.
 - [ ] **C03** — Restore the intended standard-user bridge after login, crashes and user switching. Check lock, unlock, logout, wrong-session rejection and a harmless real desktop action without stealing focus.
 - [ ] **C04** — Implement signed updates, interrupted setup recovery, repair, offline rollback and removal. Preserve settings, owner data and newer edits.
 
 ## Capabilities, routing and continuity
 
-- [ ] **D01** — Qualify owner parity across clients, both MCP profiles and discovery paths. Local source checks cover handshake, ranked ready search, pagination, schema revisions, explicit write mode and actionable unavailable diagnostics.
-- [ ] **D03** — Add persistent jobs, bounded queues, progress, cancellation and worker recovery. Prove that jobs and retries preserve responsiveness and avoid repeating effects.
 - [ ] **D04** — Qualify supported native file, process, service, network, development and media workflows with observable effects and recovery.
 - [ ] **D05** — Qualify Chrome and Firefox in managed and signed-in sessions, including navigation, scoped reads, input, transfers, recording, replay and stale references.
 - [ ] **D06** — Qualify OBS scene, stream and recording controls on isolated targets with verified outcomes.

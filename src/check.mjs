@@ -20,7 +20,7 @@ function options() {
 
 async function probe({machine,state,writeWitnessPath}) {
   const main = fileURLToPath(new URL('./main.mjs',import.meta.url))
-  const args = [main,'--machine',machine,'--state',state]
+  const args = [main,'--machine',machine,'--state',state,'--no-jobs']
   if (writeWitnessPath!==undefined) args.push('--write-witness',writeWitnessPath)
   const child = spawn(process.execPath,args,{windowsHide:true})
   const closed = new Promise(resolve=>child.once('close',resolve))
@@ -71,7 +71,7 @@ async function probe({machine,state,writeWitnessPath}) {
     child.stdin.end()
     if (!(await responses.next()).done || await closed!==0) throw new Error(stage)
     // A new child cannot attest to the supervisor's service, Internet or peer observations.
-    return {ok:true,machine,platform,incidentState:heart.state}
+    return {ok:true,machine,platform,incidentState:heart.state,...(heart.jobs && {jobs:heart.jobs})}
   } catch {
     abort()
     await closed

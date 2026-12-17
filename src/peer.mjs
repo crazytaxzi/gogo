@@ -18,24 +18,26 @@ async function readControl(stream) {
 let app
 try {
   const {values,tokens}=parseArgs({tokens:true,options:{
-    peer:{type:'string'},machine:{type:'string'},state:{type:'string'},enroll:{type:'boolean'}
+    peer:{type:'string'},machine:{type:'string'},state:{type:'string'},enroll:{type:'boolean'},
+    'write-witness':{type:'string'}
   }})
   if (tokens.length!==Object.keys(values).length || process.stdin.isTTY || process.stdout.isTTY)
     throw Object.assign(new Error('Invalid private channel'),{code:'INVALID_CONFIG'})
-  app=createApp({machine:values.machine,peerMachine:values.peer,stateDir:values.state})
+  app=createApp({machine:values.machine,peerMachine:values.peer,stateDir:values.state,
+    writeWitnessPath:values['write-witness'],startJobs:false})
   const control=await readControl(new Socket({fd:3,readable:true,writable:false}))
   if (values.enroll) {
     const receipt=Object.hasOwn(control,'peer')?app.enroll(control.local,control.peer,control.previous):app.register(control.local)
     process.stdout.write(JSON.stringify(receipt)+'\n')
-    app.close()
+    await app.close()
   } else {
     const credential={...control,pfx:Buffer.from(control.pfx,'base64')}
     try { app.attachPeer({input:process.stdin,output:process.stdout,credential}) }
     finally { credential.pfx.fill(0) }
-    process.once('beforeExit',()=>app.close())
+    process.once('beforeExit',async()=>{ await app.close() })
   }
 } catch (error) {
-  app?.close()
+  await app?.close()
   console.error(/^[A-Z][A-Z_0-9]*$/.test(error.code)?error.code:'PEER_ERROR')
   process.exitCode=1
 }

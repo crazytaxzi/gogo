@@ -1,6 +1,6 @@
 # Local configuration and recovery
 
-The source setup entry point, Windows Control Center and browser console share configuration schema 2. The local state directory holds a continuity database with the installation identity, current profile, revision, and previous accepted profile. Console edits require the installation owner's authorized local session. Console preview and cancellation leave the saved revision intact. Concurrent edits return a stale-revision error. Reload and reconcile those edits before resubmitting.
+The source setup entry point, Windows Control Center and browser console share configuration schema 2. The local state directory holds a continuity database with the installation identity, current profile, revision, and previous accepted profile. Console edits require the local console session token. Console preview and cancellation leave the saved revision intact. Concurrent edits return a stale-revision error. Reload and reconcile those edits before resubmitting.
 
 | Setting | Default | Activation |
 | --- | --- | --- |
@@ -29,7 +29,7 @@ The portable export contains the diagram side, compact mode, search limit and ch
 
 | State | Authority and storage |
 | --- | --- |
-| Signed software | A future signed installer will deliver and verify the software payload and manifest. Profile edits apply to local state. |
+| Signed software | Signed payload and manifest verification are release gates. Profile edits apply to local state. |
 | Local profile | Installation continuity database, with current and previous accepted profiles. |
 | Provider credential bindings | Local configuration stores named references. Provider or owner credential stores hold credential values. |
 | Offline trust | Establish independently on the target before validating signed installer or rollback material. |
@@ -38,6 +38,6 @@ The portable export contains the diagram side, compact mode, search limit and ch
 | Incident journal and pending reports | Separate incident database tables. Changing a profile neither imports nor rewrites journal and pending-report rows. |
 | Independent write witness | A database outside the state directory. Keep its latest valid history in place when recovering an older state directory. |
 
-The service, setup, console and diagnostic probe accept the same explicit --write-witness ABSOLUTE_FILE binding. Choose it at first setup and use that same argument on every launch for that installation. The default binding is the sibling file with the suffix .write-witness.sqlite. When launching native components against an explicitly bound installation, supply the same witness path. The witness parent must already exist, and the witness must be outside the state directory. Use separate storage and recovery procedures if a full-image rollback could revert the state directory and witness together. If both histories may have rolled back or the latest valid witness is unavailable, keep run operations offline pending independent reconciliation before any replay or new write. An older matching pair alone cannot establish what happened after the snapshot.
+The service, setup, console, diagnostic probe and peer adapter accept the same explicit --write-witness ABSOLUTE_FILE binding. Choose it at first setup and use that same argument on every launch for that installation. The default binding is the sibling file with the suffix .write-witness.sqlite. For an explicitly bound installation, pass the same witness path to native components and to the peer adapter during enrollment and subsequent launches. The witness parent must already exist, and the witness must be outside the state directory. Peer enrollment, attachment and catalog reconciliation require the bound witness. If it is unavailable, the worker keeps standalone read access. Use separate storage and recovery procedures if a full-image rollback could revert the state directory and witness together. If both histories may have rolled back or the latest valid witness is unavailable, keep run operations offline pending independent reconciliation before any replay or new write. An older matching pair alone cannot establish what happened after the snapshot.
 
 The portable export carries only the fields in Portable settings. Provider verification, delivery trust, model verification and signed software rollback have separate qualification and activation workflows.

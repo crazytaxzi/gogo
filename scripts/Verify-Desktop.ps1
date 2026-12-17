@@ -41,7 +41,7 @@ try {
     Write-Output "Engineering build $run"
     $project=Join-Path $root 'desktop\Twin.csproj'
     $config=Join-Path $root 'desktop\NuGet.Config'
-    $modules=@('app','catalog','check','console','continuity','enrollment','incidents','link','main','operations','peer','protocol','settings','tools')
+    $modules=@('app','catalog','check','console','continuity','enrollment','incidents','job-worker','jobs','link','main','operations','peer','protocol','settings','tools')
     $sources=@($modules | ForEach-Object {"src\$_.mjs"}) + @('src\ui\console.js','src\ui\index.html','src\ui\style.css')
     foreach($variant in @('ordinary','qa')){
         $dir=Join-Path $run $variant
@@ -99,7 +99,8 @@ try {
             Write-Output "Ordinary publish matched $($allowed.Count) production files and rejected QA input"
         }
         if($qa){
-            foreach($file in @($node,(Join-Path $bin 'src\console.mjs'),(Join-Path $bin 'src\app.mjs'))){
+            $required=@($node) + @('console','app','job-worker','jobs' | ForEach-Object {Join-Path $bin "src\$_.mjs"})
+            foreach($file in $required){
                 Move-Item -LiteralPath $file -Destination "$file.hidden"
                 try {
                     if((Invoke-DesktopCheck $exe $cwd) -ne 2){throw "Missing dependency accepted $file"}
