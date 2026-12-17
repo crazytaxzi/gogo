@@ -8,20 +8,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: r6-windows-gamepc
-  cancel-in-progress: >-
-    ${{ github.event_name == 'push' &&
-        github.repository == 'crazytaxzi/gogo' &&
-        github.ref == 'refs/heads/main' &&
-        github.actor == 'crazytaxzi' &&
-        github.triggering_actor == 'crazytaxzi' &&
-        github.run_attempt == 1 &&
-        github.event.deleted == false &&
-        github.event.forced == false &&
-        startsWith(github.event.before, '7616235') &&
-        github.event.head_commit.message == 'Match the registered GamePC runner label [r6-verify]' }}
-
 jobs:
   verify:
     if: >-
@@ -34,6 +20,9 @@ jobs:
           github.event.deleted == false &&
           github.event.forced == false &&
           endsWith(github.event.head_commit.message, '[r6-verify]')))
+    concurrency:
+      group: r6-windows-gamepc
+      cancel-in-progress: false
     runs-on: gogo-gamepc
     timeout-minutes: 25
     defaults:
