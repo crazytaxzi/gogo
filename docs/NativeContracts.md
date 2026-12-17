@@ -1,6 +1,6 @@
 # Native tool contracts
 
-This baseline covers the 29 native handlers exported by the worker. Use `host.` before the IDs below to address their default names on the local installation. Describe a reference to check its active handler, schema and readiness. Use an isolated fixture for manual checks, with paths the worker account can access. Follow [Native read workflows](NativeReads.md) for paging and provider limits and [Write claims and recovery](WriteSafety.md) for operation IDs, replay and recovery.
+This baseline covers the 31 native handlers exported by the worker. Use `host.` before the IDs below to address their default names on the local installation. Describe a reference to check its active handler, schema and readiness. Use an isolated fixture for manual checks, with paths the worker account can access. Follow [Native read workflows](NativeReads.md) for paging and provider limits and [Write claims and recovery](WriteSafety.md) for operation IDs, replay and recovery.
 
 ## Operator checklist
 
@@ -33,7 +33,9 @@ For a lost write reply, check the operation status on the original installation 
 | `media.jpeg` | Read | Local JPEG with a supported 8-bit sequential or progressive frame header in the bounded prefix. | JPEG dimensions and progressive flag. | Check the encoding and header size. Retry with a stable, intact copy. |
 | `media.wav` | Read | Local little-endian RIFF PCM at 8, 16, 24 or 32 bits per sample, within metadata limits. | Channel count, sample rate, bit depth and declared data bytes. | Check PCM format and sample alignment. Retry with a stable, intact copy. |
 | `network.list` | Read | Local worker with access to OS network interface data. | Pages of interface names, IP addresses, families and internal flags. | Check worker permissions. Restart paging if the interface snapshot changes. |
+| `process.inspect` | Read | Packaged Windows worker with access to a current process identified by a positive integer PID. | Point-in-time PID, short name, UTC start timestamp and working-set bytes. | Refresh the process inventory if the PID vanished. Compare the name and start time before relying on a later observation. |
 | `process.list` | Read | Packaged Windows worker and bundled inventory provider. | Pages of visible process IDs and short names. | Check package readiness and worker permissions. Refresh if the process may have exited. |
+| `service.inspect` | Read | Packaged Windows worker with query permission for one exact, case-sensitive local service key. | Point-in-time service status and the stop and pause/continue capability flags reported by Windows. | Verify the service key and case on a missing result. Treat the flags as metadata and assess authorization separately. |
 | `service.list` | Read | Packaged Windows worker and account permission to enumerate services. | Pages of service names and statuses. | Check package readiness and the current account's permissions. Refresh before acting on a status. |
 | `system.info` | Read | Initialized local worker. | Machine, OS and architecture details, CPU count, memory and uptime. | Verify that the session points to the intended running worker. |
 | `web.status` | Read | Eligible owner-saved HTTPS endpoint and usable public IPv4 DNS answers. | HTTP status code, negotiated TLS version and elapsed milliseconds for one anonymous HEAD response. | Review saved settings for an unconfigured reference. Check DNS, TLS or connectivity for the reported error. Use separate checks for destination identity, authentication and service health. |

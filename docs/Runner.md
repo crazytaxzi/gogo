@@ -17,7 +17,7 @@ The verifier captures child output privately and reports only stage status and t
 
 ### Packaged native contracts and Windows inventory
 
-The runner requires the tracked `scripts/Verify-Inventory.mjs` and its sibling `scripts/NativeContracts.mjs`. The packaged worker's catalog is paged in both MCP profiles. The verifier compares each native description's schema and mode with the pins and checks the catalog's handler enum for missing or extra names. It also runs the local Windows drive, process, service and event inventory probes under the current account, including response-budget checks.
+The runner requires the tracked `scripts/Verify-Inventory.mjs` and its sibling `scripts/NativeContracts.mjs`. The packaged worker's catalog is paged in both MCP profiles. The verifier compares each native description's schema and mode with the pins and checks the catalog's handler enum for missing or extra names. It also runs the local Windows drive, process, service and event inventory probes under the current account, including response-budget checks. In each profile it queries detail for its own disposable Node worker PID and the existing `RpcSs` service, and checks missing targets and invalid selectors.
 
 To check an existing Windows package from the checkout root, pass the executable as an absolute path on a local drive.
 
@@ -25,7 +25,7 @@ To check an existing Windows package from the checkout root, pass the executable
 node ./scripts/Verify-Inventory.mjs 'C:\path\to\package\Sentionce.Service.exe'
 ```
 
-The verifier reports `nativeContracts: 29` for each profile in its JSON summary. The required stage covers the pinned metadata for the 29 native handlers and the behavior exercised by the inventory probes. Installed-service and release qualification have separate requirements in the [native contract checklist](NativeContracts.md).
+The verifier reports `nativeContracts: 31` for each profile in its JSON summary. The required stage covers the pinned metadata for the 31 native handlers and the read-only behavior exercised by the inventory probes. It observes point-in-time process and service detail under the runner account. Installed-service identity, process and service controls, and release qualification have separate requirements in the [native contract checklist](NativeContracts.md).
 
 ### Packaged transfer
 

@@ -29,7 +29,9 @@ export const nativeContracts=Object.freeze([
   {id:'media.jpeg',readOnly:true,schemaSha256:'0d9ee93188df6813f0b19298e5534dbf32600033c5286ad48107244e6a7b1333'},
   {id:'media.wav',readOnly:true,schemaSha256:'0d9ee93188df6813f0b19298e5534dbf32600033c5286ad48107244e6a7b1333'},
   {id:'network.list',readOnly:true,schemaSha256:'bdbf6d2c11694881d6ce3e19e73e94435d2e75ee2fa32441045ce96bd67f6960'},
+  {id:'process.inspect',readOnly:true,schemaSha256:'b337ef47046457f771e2d9562da61ea05c9b0d49650b45014aae33c669235acb'},
   {id:'process.list',readOnly:true,schemaSha256:'bdbf6d2c11694881d6ce3e19e73e94435d2e75ee2fa32441045ce96bd67f6960'},
+  {id:'service.inspect',readOnly:true,schemaSha256:'0a5163ea749be9b504238930827f7b1aa159a1be21e559736dcd0bd742b73c90'},
   {id:'service.list',readOnly:true,schemaSha256:'bdbf6d2c11694881d6ce3e19e73e94435d2e75ee2fa32441045ce96bd67f6960'},
   {id:'system.info',readOnly:true,schemaSha256:'d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f'},
   {id:'web.status',readOnly:true,schemaSha256:'d746974fa9afd5e951f76f9af38954b0ad7f436f2120dc974da65e5ee39f856f'}

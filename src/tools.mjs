@@ -1124,14 +1124,14 @@ function inventoryUnavailable() {
   } catch { return 'WINDOWS_PROVIDER_REQUIRED' }
 }
 
-async function inventoryBytes(id,offset,limit) {
+async function inventoryBytes(id,...selectors) {
   const reason=inventoryUnavailable()
   if (reason) fail(reason)
   if (inventoryActive>=2) fail('INVENTORY_BUSY')
   inventoryActive++
   try {
     return await new Promise((resolve,reject)=>{
-      childProcess.execFile(inventoryProvider,['--inventory',id,String(offset),String(limit)],{
+      childProcess.execFile(inventoryProvider,['--inventory',id,...selectors.map(String)],{
         cwd:inventoryRoot,env:{},shell:false,windowsHide:true,encoding:'buffer',
         timeout:6000,killSignal:'SIGKILL',maxBuffer:512*1024
       },(error,stdout)=>error?reject(error):resolve(stdout))
@@ -1145,6 +1145,8 @@ async function inventoryBytes(id,offset,limit) {
   } finally { inventoryActive-- }
 }
 
+const serviceStatuses=['Stopped','StartPending','StopPending','Running','ContinuePending','PausePending','Paused']
+
 function inventoryRow(id,row) {
   if (!row || typeof row!=='object' || Object.keys(row).length!==2) return false
   if (id==='drive.list') return typeof row.root==='string' && /^[A-Z]:\\$/i.test(row.root) &&
@@ -1152,8 +1154,7 @@ function inventoryRow(id,row) {
   if (typeof row.name!=='string' || !/\P{White_Space}/u.test(row.name) || !row.name.isWellFormed() ||
       /[\x00-\x1f/\\]/.test(row.name)) return false
   if (id==='process.list') return Number.isInteger(row.pid) && row.pid>=0 && row.pid<=0x7fffffff
-  return id==='service.list' && ['Stopped','StartPending','StopPending','Running',
-    'ContinuePending','PausePending','Paused'].includes(row.status)
+  return id==='service.list' && serviceStatuses.includes(row.status)
 }
 
 function validEventPage(items,offset,more) {
@@ -1179,14 +1180,42 @@ function validEventPage(items,offset,more) {
   return true
 }
 
-async function inventory(id,{offset=0,limit=25},{fitsResponse}={}) {
-  const bytes=await inventoryBytes(id,offset,limit)
+async function inventoryResponse(id,...selectors) {
+  const bytes=await inventoryBytes(id,...selectors)
   let data
   try { data=JSON.parse(decode(bytes)) }
   catch { fail('INVENTORY_INVALID_RESPONSE') }
   if (!data || typeof data!=='object') fail('INVENTORY_INVALID_RESPONSE')
-  if (Object.keys(data).length===1 && ['ACCESS_DENIED','INVENTORY_FAILED'].includes(data.error))
-    fail(data.error)
+  if (Object.keys(data).length===1 && (['ACCESS_DENIED','INVENTORY_FAILED'].includes(data.error) ||
+      (id==='process.inspect' && data.error==='PROCESS_NOT_FOUND') ||
+      (id==='service.inspect' && data.error==='SERVICE_NOT_FOUND'))) fail(data.error)
+  return data
+}
+
+function validProcessDetail({pid,name,startedUtc,workingSetBytes},requested) {
+  if (pid!==requested || typeof name!=='string' || name.length>256 || !name.isWellFormed() ||
+      !/[^\p{White_Space}\ufeff]/u.test(name) || /[\p{Cc}<>:"/\\|?*]/u.test(name)) return false
+  if (typeof workingSetBytes!=='string' || !/^(0|[1-9][0-9]{0,18})$/.test(workingSetBytes) ||
+      BigInt(workingSetBytes)>0x7fffffffffffffffn) return false
+  // Validate the calendar at JS precision while retaining all seven fractional digits.
+  if (typeof startedUtc!=='string' || startedUtc.length!==28 || startedUtc.startsWith('0000') ||
+      !/^[0-9]{4}Z$/.test(startedUtc.slice(23))) return false
+  const ms=startedUtc.slice(0,23)+'Z'
+  return Number.isFinite(Date.parse(ms)) && new Date(ms).toISOString()===ms
+}
+
+async function inventoryDetail(id,selector,{fitsResponse}={}) {
+  const row=await inventoryResponse(id,selector)
+  const matches=id==='process.inspect' ? validProcessDetail(row,selector) :
+    row.name===selector && serviceStatuses.includes(row.status) &&
+    typeof row.canStop==='boolean' && typeof row.canPauseAndContinue==='boolean'
+  if (!matches || Object.keys(row).length!==4) fail('INVENTORY_INVALID_RESPONSE')
+  if (fitsResponse && !fitsResponse(row)) fail('RESULT_TOO_LARGE')
+  return row
+}
+
+async function inventory(id,{offset=0,limit=25},{fitsResponse}={}) {
+  const data=await inventoryResponse(id,offset,limit)
   const {items,more}=data
   if (Object.keys(data).length!==2 || !Array.isArray(items) || items.length>limit ||
       typeof more!=='boolean' || (more && !items.length)) fail('INVENTORY_INVALID_RESPONSE')
@@ -1211,6 +1240,11 @@ function boundedInventoryPage(items,offset,more,fitsResponse) {
   }
   if (!best) fail('RESULT_TOO_LARGE')
   return best
+}
+
+function inventoryDetailTool(id,title,description,key,spec) {
+  return {...tool(id,title,description,{[key]:spec},[key],(args,context)=>inventoryDetail(id,args[key],context)),
+    unavailable:inventoryUnavailable}
 }
 
 function inventoryTool(id,title,fields) {
@@ -1634,6 +1668,10 @@ export const tools=[
     {path,stageId},['path','stageId'],recover,false),
   tool('file.discard','Discard staged edit','Permanently delete this verified stage and its rollback copy, leaving the target unchanged.',
     {path,stageId},['path','stageId'],discard,false),
+  inventoryDetailTool('process.inspect','Inspect Windows process','Read the current process name, UTC start time and working set in bytes for one local PID.',
+    'pid',integer(0x7fffffff)),
+  inventoryDetailTool('service.inspect','Inspect Windows service','Read the current status and supported controls for one exact, case-sensitive local service key.',
+    'name',{...string(256),pattern:'^[A-Za-z0-9._-]+$'}),
   inventoryTool('event.system','List Windows System events','metadata for up to 1000 recent Windows System events (newest first)'),
   inventoryTool('event.application','List Windows Application events','metadata for up to 1000 recent Windows Application events (newest first)'),
   inventoryTool('drive.list','List Windows drives','drive roots and types'),

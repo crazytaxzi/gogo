@@ -6,7 +6,7 @@ Use the local MCP worker with files and directories the running account can read
 
 ## Existing tool names
 
-Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `drive.inspect`, `git.head`, `git.status`, `log.read`, `file.find`, `media.inspect`, `network.list`, `docker.list`, `media.jpeg`, `media.wav`, `event.system`, `event.application` or `web.status` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
+Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `drive.inspect`, `git.head`, `git.status`, `log.read`, `file.find`, `media.inspect`, `network.list`, `docker.list`, `media.jpeg`, `media.wav`, `event.system`, `event.application`, `process.inspect`, `service.inspect` or `web.status` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
 
 ## Check space before writing
 
@@ -232,6 +232,28 @@ For example, a machine with two fixed drives might return this first page in `st
 All three reads take optional integer arguments `offset` (0–1,000,000, default 0) and `limit` (1–100, default 25). Pass `nextOffset` as the next `offset` until it is `null`. A response budget can shorten a page. Each call takes a fresh snapshot, so changes between calls can cause repeats or omissions.
 
 Search omits unavailable handlers and their aliases. Describe a known reference to see `available: false` and the reason. Reads return `WINDOWS_REQUIRED` outside Windows or `WINDOWS_PROVIDER_REQUIRED` on Windows when running from source or missing the packaged provider.
+
+## Inspect a local Windows process or service
+
+Use the packaged Windows worker described above. To inspect a process, pass a PID from the local process list as an integer from 1 to 2,147,483,647. To inspect a service, pass the exact service key from the local service list. Keep its case and use 1–256 ASCII letters, digits, dots, hyphens or underscores. The tools take one selector each.
+
+For example, inspect PID 1234 in a standard session if it identifies your disposable process.
+
+```jsonl
+{"jsonrpc":"2.0","id":33,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.process.inspect","args":{"pid":1234},"maxResponseBytes":2048}}}
+```
+
+The process result contains `pid`, `name` (the short process name), `startedUtc` in `yyyy-MM-ddTHH:mm:ss.fffffffZ` form and `workingSetBytes` as a nonnegative decimal string. Preserve all seven fractional-second digits in the timestamp. Use an integer type that preserves precision if you parse the byte count. The result omits executable paths, arguments, environment variables and the owner.
+
+In a compact session, use the exact service key shown by the service list.
+
+```jsonl
+{"jsonrpc":"2.0","id":34,"method":"tools/call","params":{"name":"capabilities.define","arguments":{"mode":"read","ref":"host.service.inspect","args":{"name":"RpcSs"},"maxResponseBytes":2048}}}
+```
+
+The service result contains the exact `name`, Windows `status`, and boolean `canStop` and `canPauseAndContinue` flags. Both tools are read-only and report a point-in-time observation. PIDs can be reused. Compare the process name and start time when checking a later observation. The service flags describe capabilities reported by Windows at the time of the query. Authorization and readiness for a service change require separate verification.
+
+For `PROCESS_NOT_FOUND`, refresh the process list before selecting a PID again. For `SERVICE_NOT_FOUND`, check the exact service key and its case. For keys over 80 characters, Windows can omit an inaccessible service from enumeration. In that case the same error can mean the worker lacks visibility. For `ACCESS_DENIED`, check what the worker's current account can query. For `INVALID_INPUT`, check the selector and send only the applicable argument. Both reads return one record, so for `RESULT_TOO_LARGE`, raise `maxResponseBytes` within the [response limits](INTERFACES.md#response-budgets-and-continuation). For `INVENTORY_BUSY` or `INVENTORY_TIMEOUT`, retry after other inventory work finishes. Persistent `INVENTORY_FAILED` or `INVENTORY_INVALID_RESPONSE` warrants checking the packaged worker and provider together.
 
 ## Read recent Windows events
 

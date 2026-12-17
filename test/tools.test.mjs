@@ -276,6 +276,15 @@ const eventIds=['event.system','event.application']
 const eventRow={recordId:'9223372036854775807',eventId:65535,level:null,
   timeUtc:'2024-02-29T23:59:59.999Z',provider:'Fixture'}
 const inventoryIds=['drive.list','process.list','service.list',...eventIds]
+const processDetail={pid:2147483647,name:'Fixture.作業',startedUtc:'2024-02-29T23:59:59.1234567Z',
+  workingSetBytes:'9223372036854775807'}
+const serviceDetail={name:'Fixture_Service-1.test',status:'Running',canStop:true,canPauseAndContinue:false}
+const detailCases=[
+  {id:'process.inspect',input:{pid:processDetail.pid},row:processDetail,notFound:'PROCESS_NOT_FOUND',
+    properties:{pid:{type:'integer',minimum:1,maximum:2147483647}}},
+  {id:'service.inspect',input:{name:serviceDetail.name},row:serviceDetail,notFound:'SERVICE_NOT_FOUND',
+    properties:{name:{type:'string',minLength:1,maxLength:256,pattern:'^[A-Za-z0-9._-]+$'}}}
+]
 test('inventory has closed read schemas and validates before checking provider availability',async t=>{
   t.mock.method(os,'platform',()=> 'linux')
   for (const id of inventoryIds) {
@@ -358,6 +367,12 @@ test('all inventory handlers require a complete nonempty package before spawning
     for (const id of inventoryIds) {
       assert.equal(get(id).unavailable(),'WINDOWS_PROVIDER_REQUIRED',file)
       await assert.rejects(get(id).invoke({}),{code:'WINDOWS_PROVIDER_REQUIRED'})
+    }
+    for (const {id,input} of detailCases) {
+      const entry=get(id)
+      assert.ok(entry,'missing packaged inventory detail handler '+id)
+      assert.equal(entry.unavailable(),'WINDOWS_PROVIDER_REQUIRED',file)
+      await assert.rejects(entry.invoke(input),{code:'WINDOWS_PROVIDER_REQUIRED'})
     }
     await writeFile(file,'')
     assert.equal(get('drive.list').unavailable(),'WINDOWS_PROVIDER_REQUIRED',file)
@@ -532,4 +547,158 @@ test('event history refuses duplicate or ascending IDs, oversized pages and impo
       await assert.rejects(get(id).invoke({offset,limit}),{code:'INVENTORY_INVALID_RESPONSE'})
     }
   }
+})
+
+test('inventory detail schemas refuse invalid identifiers even without a provider',async t=>{
+  let platform='linux'
+  t.mock.method(os,'platform',()=>platform)
+  const spawn=t.mock.method(childProcess,'execFile',()=>assert.fail('an unavailable detail handler spawned a provider'))
+  const valid={
+    'process.inspect':[{pid:1},{pid:2147483647}],
+    'service.inspect':[{name:'a'},{name:'A'.repeat(256)},{name:'Fixture_Service-1.test'}]
+  }
+  const invalid={
+    'process.inspect':[-1,0,2147483648,1.5,true,null,'1','01','+1','1; command'].map(pid=>({pid})),
+    'service.inspect':['','A'.repeat(257),'Display Name','Service*','Service?','Service/Other','\\\\Host\\Service',
+      'Service:Other','Service\n',' Service','Service\0','月'].map(name=>({name}))
+  }
+  for (const {id,input,properties} of detailCases) {
+    platform='linux'
+    const entry=tools.find(tool=>tool.id===id)
+    assert.ok(entry,'missing native inventory detail handler '+id)
+    assert.equal(entry.handler,id)
+    assert.equal(entry.readOnly,true)
+    assert.deepEqual(entry.inputSchema,{type:'object',properties,required:Object.keys(properties),additionalProperties:false})
+    assert.equal(entry.unavailable(),'WINDOWS_REQUIRED')
+    for (const args of [{},null,[],{...input,path:'fixture'},{...input,machine:'remote'},
+      {...input,command:'fixture'},{...input,offset:0},...invalid[id]]) {
+      await assert.rejects(entry.invoke(args),{code:'INVALID_INPUT',message:'INVALID_INPUT'})
+    }
+    for (const args of valid[id]) await assert.rejects(entry.invoke(args),{code:'WINDOWS_REQUIRED'})
+    platform='win32'
+    assert.equal(entry.unavailable(),'WINDOWS_PROVIDER_REQUIRED')
+    await assert.rejects(entry.invoke(input),{code:'WINDOWS_PROVIDER_REQUIRED'})
+  }
+  assert.equal(spawn.mock.callCount(),0)
+})
+
+test('inventory detail requests use exact provider argv and return bounded point-in-time metadata',async t=>{
+  const {get,root,provider,calls,reply}=await inventoryFixture(t)
+  for (const {id,input,row} of detailCases) {
+    const entry=get(id)
+    assert.ok(entry,'missing packaged inventory detail handler '+id)
+    assert.equal(entry.unavailable(),undefined)
+    reply.body=row
+    const fits=t.mock.fn(value=>Buffer.byteLength(JSON.stringify(value))<=1024)
+    assert.deepEqual(await entry.invoke(input,{fitsResponse:fits}),row)
+    assert.deepEqual(fits.mock.calls.map(({arguments:args})=>args),[[row]])
+    const {file,args,options}=calls.at(-1)
+    assert.equal(file,provider)
+    assert.deepEqual(args,['--inventory',id,String(Object.values(input)[0])])
+    assert.equal(options.cwd,root)
+    assert.deepEqual(options.env,{})
+    assert.equal(options.shell,false)
+    assert.equal(options.windowsHide,true)
+    assert.equal(options.encoding,'buffer')
+    assert.equal(options.killSignal,'SIGKILL')
+    assert.ok(options.timeout>0 && options.timeout<=6000)
+    assert.ok(options.maxBuffer>0 && options.maxBuffer<=512*1024)
+    await assert.rejects(entry.invoke(input,{fitsResponse:()=>false}),{code:'RESULT_TOO_LARGE'})
+  }
+
+  const process=get('process.inspect'), service=get('service.inspect')
+  reply.body={...processDetail,pid:1,startedUtc:'0001-01-01T00:00:00.0000001Z',workingSetBytes:'0'}
+  assert.deepEqual(await process.invoke({pid:1}),reply.body)
+  for (const status of ['Stopped','StartPending','StopPending','Running','ContinuePending','PausePending','Paused']) {
+    reply.body={...serviceDetail,status,canStop:false,canPauseAndContinue:true}
+    assert.deepEqual(await service.invoke({name:serviceDetail.name}),reply.body)
+  }
+  const name='A'.repeat(256)
+  reply.body={...serviceDetail,name}
+  assert.deepEqual(await service.invoke({name}),reply.body)
+  assert.deepEqual(calls.at(-1).args,['--inventory','service.inspect',name])
+})
+
+test('inventory detail validators fail closed on malformed or private metadata',async t=>{
+  const {get,reply}=await inventoryFixture(t)
+  const invalid={code:'INVENTORY_INVALID_RESPONSE',message:'INVENTORY_INVALID_RESPONSE'}
+  const processFields={
+    pid:[0,2147483646,'2147483647',null],
+    name:[null,1,'',' \u00a0','\ufeff','\ud800','a\nx','a\u0085x','a\u007fx','x'.repeat(257),
+      'C:\\fixture','x/y','x:y','x*','x?', 'x|','x<','x>','x"'],
+    startedUtc:[null,0,'0000-01-01T00:00:00.0000000Z','2023-02-29T00:00:00.0000000Z',
+      '2024-01-01T24:00:00.0000000Z','2024-02-29T23:59:59.123456Z',
+      '2024-02-29T23:59:59.12345678Z','2024-02-29T23:59:59.1234567+00:00',
+      '2024-02-29T23:59:59.1234567z'],
+    workingSetBytes:[null,0,-1,'','00','01','-0','-1','+1','1e0','1.0','1\n','9223372036854775808']
+  }
+  const serviceFields={name:[null,1,'',serviceDetail.name.toLowerCase(),'other','Display Name','\\\\Host\\Service'],
+    status:[null,4,'running','Unknown'],canStop:[null,1,'true'],canPauseAndContinue:[null,0,'false']}
+  for (const [index,{id,input,row}] of detailCases.entries()) {
+    const entry=get(id)
+    assert.ok(entry,'missing packaged inventory detail handler '+id)
+    const badFields=index===0?processFields:serviceFields
+    const privateFields=index===0?['path','args','environment','owner']:['path','displayName','machine','credentials']
+    const malformed=[null,{},[],{items:[row],more:false},...privateFields.map(key=>({...row,[key]:'private'}))]
+    for (const [field,values] of Object.entries(badFields)) {
+      for (const value of values) malformed.push({...row,[field]:value})
+      malformed.push({...row,[field]:undefined,private:'not public'})
+    }
+    for (const body of malformed) {
+      reply.body=body
+      await assert.rejects(entry.invoke(input,{fitsResponse:()=>assert.fail('unchecked inventory detail')}),invalid)
+    }
+    const bytes=Buffer.from(JSON.stringify(row))
+    bytes[bytes.indexOf('Fixture')]=0xff
+    for (const malformedBytes of [Buffer.from('{private'),bytes]) {
+      reply.bytes=malformedBytes
+      await assert.rejects(entry.invoke(input),invalid)
+    }
+    reply.bytes=undefined
+  }
+})
+
+test('inventory detail errors are redacted and share provider slots with list handlers',async t=>{
+  const {get,calls,reply}=await inventoryFixture(t)
+  const invalid={code:'INVENTORY_INVALID_RESPONSE',message:'INVENTORY_INVALID_RESPONSE'}
+  for (const {id,input,notFound} of detailCases) {
+    const entry=get(id)
+    assert.ok(entry,'missing packaged inventory detail handler '+id)
+    for (const error of [notFound,'ACCESS_DENIED','INVENTORY_FAILED']) {
+      reply.body={error}
+      await assert.rejects(entry.invoke(input),{code:error,message:error})
+      reply.body={error,message:'private'}
+      await assert.rejects(entry.invoke(input),invalid)
+    }
+    for (const error of ['private',detailCases.find(detail=>detail.id!==id).notFound]) {
+      reply.body={error}
+      await assert.rejects(entry.invoke(input),invalid)
+    }
+    for (const [details,code] of [[{code:'ENOENT'},'WINDOWS_PROVIDER_REQUIRED'],[{code:'EPERM'},'ACCESS_DENIED'],
+      [{code:'EACCES'},'ACCESS_DENIED'],[{code:1},'INVENTORY_FAILED'],[{killed:true},'INVENTORY_TIMEOUT'],
+      [{code:'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'},'INVENTORY_INVALID_RESPONSE']]) {
+      reply.error=Object.assign(new Error('private process diagnostics'),details)
+      await assert.rejects(entry.invoke(input),{code,message:code})
+    }
+    reply.error=null
+  }
+
+  const [processCase,serviceCase]=detailCases
+  const inspectProcess=()=>get(processCase.id).invoke(processCase.input)
+  const inspectService=()=>get(serviceCase.id).invoke(serviceCase.input)
+  reply.pending=true
+  const timedOut=assert.rejects(inspectProcess(),{code:'INVENTORY_TIMEOUT',message:'INVENTORY_TIMEOUT'})
+  const listing=get('process.list').invoke({})
+  const [detail,list]=calls.slice(-2), count=calls.length
+  await assert.rejects(inspectService(),{code:'INVENTORY_BUSY',message:'INVENTORY_BUSY'})
+  assert.equal(calls.length,count)
+  detail.callback(Object.assign(new Error('private timeout'),{killed:true}))
+  await timedOut
+  reply.pending=false
+  reply.body=serviceDetail
+  assert.deepEqual(await inspectService(),serviceDetail)
+  list.callback(null,Buffer.from('{"items":[],"more":false}'))
+  assert.deepEqual(await listing,{items:[],nextOffset:null})
+  reply.body=processDetail
+  assert.deepEqual(await inspectProcess(),processDetail)
 })

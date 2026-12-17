@@ -311,12 +311,15 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   const previousRegistry=['system.info','file.inspect','file.read','file.hash','directory.list','file.search',
     'file.stage','file.apply','file.rollback','file.recover','file.discard']
   const inventory=['drive.list','process.list','service.list','event.system','event.application']
+  const details=[['process.inspect',{pid:1},'custom.process_detail'],
+    ['service.inspect',{name:'Fixture.Service'},'custom.service_detail']]
+  const detailIds=details.map(([id])=>id)
   const gitAndDocker=['git.status','docker.list']
   const nativeReads=['network.list','media.jpeg','media.wav',...gitAndDocker]
   const binaryStage='file.stage_binary'
   const binaryCreate='file.create_binary'
   const webStatus='web.status'
-  const laterHandlers=['git.head','log.read','drive.inspect','file.find','media.inspect',...inventory,...nativeReads,
+  const laterHandlers=['git.head','log.read','drive.inspect','file.find','media.inspect',...inventory,...detailIds,...nativeReads,
     binaryStage,binaryCreate,webStatus]
   const releasedRevisions={
     'catalog.create':'fab16c063bc4c35a7ef11d4e11ac905ebfc3a204ab270832a114c9d452d57236',
@@ -353,18 +356,25 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   try {
     // Check the upgrade itself before a fresh peer can supply missing seeds.
     const seeded=await list(upgraded)
-    for (const id of [...inventory,...nativeReads,binaryStage,binaryCreate,webStatus]) {
+    for (const id of [...inventory,...detailIds,...nativeReads,binaryStage,binaryCreate,webStatus]) {
       const row=seeded.find(row=>row.id===id)
       assert.equal(row?.handler,id)
       assert.equal(row.revision,current.find(row=>row.id===id).revision)
     }
     const pair=connect(upgraded,b)
     await eventually(()=>pair.first.status().synced && pair.second.status().synced)
+    for (const [handler,,id] of details) {
+      const alias=await action(upgraded,game.member.machine,'create',
+        {id,title:'Fixture native detail',description:'Inspect a local fixture target',handler},'add-'+handler.replace('.','-'))
+      await eventually(async()=> (await list(b)).some(row=>row.id===id && row.revision===alias.revision))
+    }
     const webAlias=await action(upgraded,game.member.machine,'create',
       {id:'custom.web_check',title:'Saved endpoint status',description:'Check the saved endpoint',handler:webStatus},
       'add-web-alias')
     await eventually(async()=> (await list(b)).some(row=>row.revision===webAlias.revision))
     const webRefs=['host.'+webStatus,'host.'+webAlias.id]
+    const detailRefs=details.flatMap(([id,,alias])=>['host.'+id,'host.'+alias])
+    const reason=process.platform==='win32'?'WINDOWS_PROVIDER_REQUIRED':'WINDOWS_REQUIRED'
     for (const [app,target] of [[upgraded,game.member.machine],[b,stream.member.machine]]) {
       for (const [id,revision] of Object.entries(releasedRevisions)) {
         const tool=await app.dispatch('capabilities.describe',{ref:'host.'+id})
@@ -382,6 +392,24 @@ test('published catalog seeds and owner collisions converge with a fresh native 
         const tool=await app.dispatch('capabilities.describe',{ref:'host.'+id})
         assert.equal(tool.handler,id)
         assert.equal(tool.readOnly,true)
+      }
+      for (const [id,input,alias] of details) {
+        const native=await app.dispatch('capabilities.describe',{ref:'host.'+id})
+        for (const name of [id,alias]) {
+          const tool=await app.dispatch('capabilities.describe',{ref:'host.'+name})
+          assert.equal(tool.handler,id)
+          assert.equal(tool.target,target)
+          assert.equal(tool.readOnly,true)
+          assert.equal(tool.available,false)
+          assert.equal(tool.reason,reason)
+          assert.deepEqual(tool.inputSchema,native.inputSchema)
+          await assert.rejects(read(app,'host.'+name,input),{code:reason})
+          await assert.rejects(read(app,'remote.'+name,input),{code:'PEER_CAPABILITY_UNAVAILABLE'})
+        }
+      }
+      for (const query of ['process','service','fixture native detail']) {
+        const {matches}=await app.dispatch('capabilities.search',{query,limit:50})
+        assert.ok(matches.every(({ref})=>!detailRefs.includes(ref)))
       }
       const {matches}=await app.dispatch('capabilities.search',{query:'web'})
       assert.ok(matches.every(({ref})=>!webRefs.includes(ref)))

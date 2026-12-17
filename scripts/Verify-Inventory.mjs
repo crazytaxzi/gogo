@@ -1,5 +1,6 @@
 // Run with Node and the absolute path to a built Windows package's Sentionce.Service.exe.
 import { spawn, spawnSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
 import { basename, dirname, join, normalize, parse, relative } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
@@ -9,6 +10,8 @@ const budget = 2048
 const eventHandlers = ['event.system','event.application']
 const eventWindow = 1000
 const handlers = ['drive.list','process.list','service.list',...eventHandlers]
+const rpcService = 'RpcSs'
+const maxPid = 2147483647
 const localControls = new Set(['mcp.heart','incident.decide','operation.status',
   'catalog.list','catalog.branches','catalog.resolve','catalog.create','catalog.edit',
   'catalog.enable','catalog.disable','catalog.delete','catalog.import',
@@ -31,7 +34,12 @@ function checkBoundary(exe,options) {
     ['process.list','-1','1'],['process.list','1000001','1'],['service.list','0','0'],
     ['service.list','0','101'],['drive.list','0','1.5'],['event.security','0','1'],
     ['Security','0','1'],['System','0','1'],['Application','0','1'],
-    ['event.system','0','1','Security'],['event.application','0','1','Security']
+    ['event.system','0','1','Security'],['event.application','0','1','Security'],
+    ['process.inspect'],['process.inspect','0'],['process.inspect','01'],
+    ['process.inspect','+1'],['process.inspect','1.5'],['process.inspect',String(maxPid+1)],
+    ['process.inspect',String(maxPid),'extra'],
+    ['service.inspect'],['service.inspect','Rpc Ss'],['service.inspect','RpcSs*'],
+    ['service.inspect','a'.repeat(257)],['service.inspect',rpcService,'extra']
   ]) {
     const result = spawnSync(exe,['--inventory',...args],options)
     check(!result.error && result.status>0 && !result.stdout.length && !result.stderr.length,
@@ -40,7 +48,7 @@ function checkBoundary(exe,options) {
 
   // The service name and numeric SERVICE_RUNNING state are independent of display language.
   const sc = join(process.env.SystemRoot,'System32','sc.exe')
-  const query = spawnSync(sc,['query','RpcSs'],options)
+  const query = spawnSync(sc,['query',rpcService],options)
   check(query.status===0 && /\bRpcSs\b/i.test(query.stdout) && /\b4\b/.test(query.stdout),
     'Windows did not confirm the running RPC service')
 }
@@ -146,6 +154,52 @@ async function verifyCatalog(call,{nativeContracts,assertNativeContracts}) {
     new Set(enumeration).size===nativeIds.size && enumeration.every(id=>nativeIds.has(id)),
     'catalog creation handler enum did not match')
   return descriptions
+}
+
+async function verifyDetails(call,descriptions,pid) {
+  const targets = [
+    {handler:'process.inspect',selector:'pid',args:{pid},
+      schema:{type:'integer',minimum:1,maximum:maxPid},
+      invalid:[{},{pid:0},{pid:maxPid+1},{pid:1.5},{pid:String(pid)},{pid,extra:true}]},
+    {handler:'service.inspect',selector:'name',args:{name:rpcService},
+      schema:{type:'string',minLength:1,maxLength:256,pattern:'^[A-Za-z0-9._-]+$'},
+      invalid:[{},{name:''},{name:'Rpc Ss'},{name:'RpcSs*'},{name:'a'.repeat(257)},
+        {name:rpcService,extra:true}]}
+  ]
+  for (const {handler,selector,args,schema,invalid} of targets) {
+    const description = descriptions.get(handler)
+    check(description?.handler===handler && description.readOnly===true && description.available!==false &&
+      isDeepStrictEqual(description.inputSchema,{type:'object',properties:{[selector]:schema},
+        required:[selector],additionalProperties:false}),handler+' incorrect description')
+    for (const badArgs of invalid) await call('read',handler,{args:badArgs},'INVALID_INPUT')
+    await call('run',handler,{target:machine,operationId:handler.replace('.','-'),args},'WRITE_REQUIRED')
+  }
+
+  const processDetails = await call('read','process.inspect',{args:{pid},maxResponseBytes:budget})
+  check(exact(processDetails,['pid','name','startedUtc','workingSetBytes']) &&
+    processDetails.pid===pid && typeof processDetails.name==='string' && processDetails.name.toLowerCase()==='node',
+    'incorrect fixture process details')
+  const {startedUtc,workingSetBytes} = processDetails
+  check(typeof startedUtc==='string' && !startedUtc.startsWith('0000') &&
+    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{7}Z$/.test(startedUtc),'invalid process start time')
+  const milliseconds = startedUtc.slice(0,23)+'Z'
+  const parsed = Date.parse(milliseconds)
+  check(Number.isFinite(parsed) && new Date(parsed).toISOString()===milliseconds,'invalid process start time')
+  check(typeof workingSetBytes==='string' && /^(?:0|[1-9][0-9]{0,18})$/.test(workingSetBytes) &&
+    BigInt(workingSetBytes)<=9223372036854775807n,'invalid process working set')
+
+  const serviceDetails = await call('read','service.inspect',{args:{name:rpcService},maxResponseBytes:budget})
+  check(exact(serviceDetails,['name','status','canStop','canPauseAndContinue']) &&
+    serviceDetails.name===rpcService && serviceDetails.status==='Running' &&
+    typeof serviceDetails.canStop==='boolean' && typeof serviceDetails.canPauseAndContinue==='boolean',
+    'incorrect RPC service details')
+
+  // The odd maximum signed PID cannot name an allocated Windows process.
+  await call('read','process.inspect',{args:{pid:maxPid},maxResponseBytes:budget},'PROCESS_NOT_FOUND')
+  const missingService = ('SentionceVerificationMissing_'+randomUUID()).padEnd(256,'_')
+  await call('read','service.inspect',{args:{name:missingService},maxResponseBytes:budget},'SERVICE_NOT_FOUND')
+  await call('read','service.inspect',{args:{name:rpcService.toLowerCase()},maxResponseBytes:budget},
+    'SERVICE_NOT_FOUND')
 }
 
 async function verifyProfile(profile,node,worker,options,contracts) {
@@ -264,7 +318,8 @@ async function verifyProfile(profile,node,worker,options,contracts) {
     check(eventLogsWithRows>0,'neither event log returned a row')
     await find('drive.list',item=>item.root.toUpperCase()===parse(node).root.toUpperCase())
     await find('process.list',item=>item.pid===child.pid && item.name.toLowerCase()==='node',3)
-    await find('service.list',item=>item.name.toLowerCase()==='rpcss' && item.status==='Running')
+    await find('service.list',item=>item.name.toLowerCase()===rpcService.toLowerCase() && item.status==='Running')
+    await verifyDetails(call,descriptions,child.pid)
     return {profile,requests,pages,maxBudgetedBytes,eventLogsWithRows,eventContinuations,
       nativeContracts:descriptions.size}
   } finally {

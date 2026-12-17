@@ -2,9 +2,11 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Diagnostics.Eventing.Reader;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security;
 using System.ServiceProcess;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace Sentionce.Service;
 
@@ -37,9 +39,15 @@ static class WindowsInventory
 
     public static int Run(string[] args)
     {
-        if (args.Length != 4 || args[0] != "--inventory" ||
-            !TryNumber(args[2], out int offset) || offset is < 0 or > 1_000_000 ||
-            !TryNumber(args[3], out int limit) || limit is < 1 or > 100)
+        if (args.Length < 2 || args[0] != "--inventory") return 2;
+        int offset = 0, limit = 0;
+        if (args[1] is "process.inspect" or "service.inspect")
+        {
+            if (args.Length != 3) return 2;
+        }
+        else if (args.Length != 4 ||
+            !TryNumber(args[2], out offset) || offset is < 0 or > 1_000_000 ||
+            !TryNumber(args[3], out limit) || limit is < 1 or > 100)
             return 2;
 
         byte[] response;
@@ -47,6 +55,15 @@ static class WindowsInventory
         {
             switch (args[1])
             {
+                case "process.inspect":
+                    if (!TryNumber(args[2], out int pid) || pid <= 0 || args[2][0] == '0') return 2;
+                    response = InspectProcess(pid);
+                    break;
+                case "service.inspect":
+                    if (args[2].Length is < 1 or > 256 ||
+                        !args[2].All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_')) return 2;
+                    response = InspectService(args[2]);
+                    break;
                 case "drive.list":
                     // Only inspect drive type. Even a readiness check can touch the media.
                     var drives = Snapshot(DriveInfo.GetDrives(), d => new { root = d.Name, type = d.DriveType })
@@ -80,8 +97,15 @@ static class WindowsInventory
         }
         catch (Exception ex)
         {
-            string error = ex.GetBaseException() is UnauthorizedAccessException or SecurityException
-                or Win32Exception { NativeErrorCode: 5 } ? "ACCESS_DENIED" : "INVENTORY_FAILED";
+            string error = ex.GetBaseException() switch
+            {
+                UnauthorizedAccessException or SecurityException or Win32Exception { NativeErrorCode: 5 }
+                    => "ACCESS_DENIED",
+                ArgumentException or InvalidOperationException or Win32Exception { NativeErrorCode: 87 or 1168 }
+                    when args[1] == "process.inspect" => "PROCESS_NOT_FOUND",
+                Win32Exception { NativeErrorCode: 1060 } when args[1] == "service.inspect" => "SERVICE_NOT_FOUND",
+                _ => "INVENTORY_FAILED"
+            };
             response = JsonSerializer.SerializeToUtf8Bytes(new { error });
         }
 
@@ -92,6 +116,77 @@ static class WindowsInventory
             return 0;
         }
         catch (IOException) { return 1; }
+    }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern SafeProcessHandle OpenProcess(uint access, [MarshalAs(UnmanagedType.Bool)] bool inherit, int pid);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+
+    static byte[] InspectProcess(int pid)
+    {
+        // Process.Handle would request full access. Keep a synchronization-only
+        // handle across all PID-based reads and reject exit, including PID reuse.
+        const uint synchronize = 0x00100000, waitTimeout = 258;
+        using var pin = OpenProcess(synchronize, false, pid);
+        if (pin.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+        using var process = Process.GetProcessById(pid);
+        string name = process.ProcessName;
+        DateTime started = process.StartTime.ToUniversalTime();
+        long bytes = process.WorkingSet64;
+        if (name.Length > 256 || !ValidName(name, isProvider: true) ||
+            name.Any(c => c is '<' or '>' or ':' or '"' or '/' or '\\' or '|' or '?' or '*') || bytes < 0)
+            throw new InvalidDataException();
+
+        uint state = WaitForSingleObject(pin, 0);
+        if (state == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (state != waitTimeout) throw new InvalidOperationException();
+        return JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            pid,
+            name,
+            startedUtc = started.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture),
+            workingSetBytes = bytes.ToString(CultureInfo.InvariantCulture)
+        });
+    }
+
+    static byte[] InspectService(string name)
+    {
+        // The string constructor accepts display names, and OpenService ignores
+        // case. Use only an exact key from the local enumeration.
+        var services = ServiceController.GetServices();
+        try
+        {
+            var service = Array.Find(services, item => StringComparer.Ordinal.Equals(item.ServiceName, name));
+            if (service is null)
+            {
+                // Enumeration may omit a service for lack of query rights.
+                // Probe only for a permission error; the .NET setter caps keys
+                // at 80 characters although Windows permits 256.
+                if (name.Length <= 80)
+                {
+                    using var probe = new ServiceController { ServiceName = name };
+                    _ = probe.Status;
+                }
+                return JsonSerializer.SerializeToUtf8Bytes(new { error = "SERVICE_NOT_FOUND" });
+            }
+            ServiceControllerStatus state = service.Status;
+            if (!Enum.IsDefined(state)) throw new InvalidDataException();
+            return JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                name,
+                status = state.ToString(),
+                canStop = service.CanStop,
+                canPauseAndContinue = service.CanPauseAndContinue
+            });
+        }
+        finally
+        {
+            foreach (var item in services) item.Dispose();
+        }
     }
 
     static byte[] EventPage(string log, int offset, int limit)
