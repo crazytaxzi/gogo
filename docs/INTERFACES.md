@@ -56,6 +56,7 @@ The byte count includes the full UTF-8 JSON-RPC envelope, request ID, escaping, 
 | `capabilities.search` | When a small byte budget splits the ranked window, pass `nextOffset` as `offset` with the same query, limit and budget. A missing or null offset ends the window. |
 | `host.catalog.list` | Pass `nextOffset` as `args.offset`. A null offset ends the catalog. |
 | `host.file.read` | Add the result's `bytes` to `args.offset` until `eof` is true. UTF-8 pages end at whole characters. |
+| `host.log.read` | Pass `nextCursor` as `args.cursor` with the same log path and filters. |
 
 An entry with `detailsOmitted: true` was too large for an individual page. Its identity and revision remain available. Inspect it individually with a larger response budget where supported. An oversized result without a pageable representation produces `RESULT_TOO_LARGE`. Catalog and search offsets are views of the current catalog. Refresh from the beginning after catalog changes.
 
@@ -73,6 +74,8 @@ Prefix the following IDs with `host.` for calls. Always fetch the current schema
 | `file.inspect`, `file.hash` | Metadata or SHA-256 for an absolute path |
 | `file.read` | Byte range, default 8,192 bytes, maximum 65,536. Advance by the bytes returned. Use `base64` for raw bytes. |
 | `directory.list`, `file.search` | Up to 100 immediate entries, or recursive filename matching with a 4,096-entry scan bound |
+| `log.read` | Read complete UTF-8 log lines with optional literal substring and severity filters, bounded scanning and a snapshot cursor. |
+| `git.head` | Read HEAD, branch and commit ID from an ordinary local checkout. |
 | `catalog.list`, `catalog.branches` | Page through definitions with `offset` and `limit`, or inspect branches by unprefixed `id` |
 | `catalog.create`, `catalog.edit` | Bind `id`, `title`, `description` and `handler` to a built-in local handler. Edits also need `expectedRevision`. |
 | `catalog.enable`, `catalog.disable`, `catalog.delete` | Require `id` and `expectedRevision`. Disabled entries remain visible to catalog inspection. |
@@ -97,6 +100,8 @@ Substitute the revision, the returned job ID and an absolute path on the worker'
 Submit returns the initial queued status. Poll status for `state`, `progress` and the terminal `result` or `error`. Cancellation of a queued job takes effect immediately. A running job may report `CANCELLING` until its worker exits. If the job finished first, cancel returns the existing terminal status. Retry an interrupted submit or cancel using the same original reference, target, operation ID and arguments. A replay returns the original receipt. Read job status to see current progress. `JOB_QUEUE_FULL` records a refusal because the active-job queue was full. `JOB_STORE_BUSY` records a refusal when contention prevents the job database from beginning its write transaction. After a confirmed refusal, wait for capacity or contention to clear and use a new operation ID for the new attempt. `JOB_CONTROL_BUSY` occurs before a claim, so the same ID can be retried. If the reply was lost or the outcome is uncertain, keep the original ID and follow [write safety](WriteSafety.md).
 
 Jobs run only on the accepting installation. The queued workload is limited to the local read-only file hash handler, including an eligible alias. It rechecks the pinned revision before each attempt, uses at most two concurrent workers and admits at most eight active jobs. A file may be up to 16 GiB. Each attempt has a 120-second deadline, with termination dependent on filesystem I/O returning. See [job states, restart behavior and retention](Jobs.md). If `host.mcp.heart` reports `jobs.state: "blocked"`, see [scheduler recovery](Jobs.md#scheduler-unavailable).
+
+See [native read workflows](NativeReads.md) for local file verification and directory reads.
 
 ## Desktop field on local health reads
 

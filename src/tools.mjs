@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import * as os from 'node:os'
-import { dirname, join, normalize, parse, sep, isAbsolute } from 'node:path'
+import { dirname, join, normalize, parse, relative, sep, isAbsolute } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
 
 const maxEdit = 1024 * 1024
@@ -19,6 +19,15 @@ const string = (maxLength, minLength=1) => ({type:'string',minLength,maxLength})
 const integer = (maximum,minimum=1) => ({type:'integer',minimum,maximum})
 const path = {...string(4096), description:'Absolute local path without symlinks'}
 const limit = integer(100)
+const logSeverities = ['trace','debug','info','warn','error','fatal']
+const logProperties = {
+  path,
+  contains:{...string(256),description:'Case-sensitive literal substring.'},
+  severity:{...string(5),enum:logSeverities},
+  maxBytes:{...integer(65536),default:16384},
+  maxLines:{...integer(200),default:50},
+  cursor:{...string(164),description:'Continuation from the same path, filter and unchanged file.'}
+}
 const expectedSha256 = {...string(64,64),pattern:'^[0-9a-f]{64}$'}
 const stageId = {...string(160,160),pattern:'^[0-9a-f]{160}$'}
 
@@ -57,8 +66,7 @@ function tool(id,title,description,properties,required,action,readOnly=true) {
     let perform
     try {
       validate(args,inputSchema,id==='file.discard' || id==='file.recover')
-      if (id==='directory.list' || id==='file.search') return action(args,context?.protectedPath)
-      if (readOnly) return action(args)
+      if (readOnly) return action(args,context)
       // Write handlers prepare synchronously and return the first mutating step.
       perform=(id==='file.stage' || id==='file.recover')?action(args,context?.nonce):action(args)
       return perform()
@@ -96,6 +104,98 @@ function decode(buf) {
   try { return new TextDecoder('utf8',{fatal:true,ignoreBOM:true}).decode(buf) }
   catch { fail('INVALID_UTF8') }
 }
+const objectId=/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
+const gitHeadLimit=1024
+const packedRefsLimit=1024*1024
+
+function gitText(name,limit,protectedPath,optional=false) {
+  function inspect() {
+    checkPath(name,true)
+    if (protectedPath?.(name)) fail('PROTECTED_STATE')
+    const stat=fs.lstatSync(name,{bigint:true})
+    if (!stat.isFile() || stat.nlink!==1n || relative(name,fs.realpathSync.native(name))!=='')
+      fail('UNSAFE_PATH')
+    return stat
+  }
+  let before
+  try { before=inspect() }
+  catch (error) {
+    if (optional && error.code==='ENOENT') return undefined
+    throw error
+  }
+  if (before.size>BigInt(limit)) fail('GIT_METADATA_TOO_LARGE')
+  const same=(left,right)=>left.dev===right.dev && left.ino===right.ino && left.nlink===right.nlink &&
+    left.size===right.size && left.ctimeNs===right.ctimeNs && left.mtimeNs===right.mtimeNs
+  const fd=fs.openSync(name,fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW??0) |
+    (fs.constants.O_NONBLOCK??0))
+  try {
+    const initial=fs.fstatSync(fd,{bigint:true})
+    if (!initial.isFile() || !same(before,initial) || !same(initial,inspect())) fail('GIT_METADATA_CHANGED')
+    const data=bytes(fd,0,Number(initial.size)+1)
+    if (BigInt(data.length)!==initial.size || !same(initial,fs.fstatSync(fd,{bigint:true})) ||
+        !same(initial,inspect())) fail('GIT_METADATA_CHANGED')
+    return decode(data)
+  } finally { fs.closeSync(fd) }
+}
+
+function validBranch(branch) {
+  return branch && Buffer.byteLength(branch)<=128 && !/[\x00-\x20\x7f~^:?*\[\\]/.test(branch) &&
+    !branch.includes('..') && !branch.includes('@{') && !branch.endsWith('.') &&
+    branch.split('/').every(part=>part && !part.startsWith('.') && !part.endsWith('.lock') &&
+      (process.platform!=='win32' || (!part.endsWith('.') &&
+        !/^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(part))))
+}
+
+function packedBranch(text,ref) {
+  let commit
+  for (const line of text?.split(/\r?\n/)??[]) {
+    if (!line || line.startsWith('#') || line.startsWith('^')) continue
+    const space=line.indexOf(' ')
+    const candidate=line.slice(0,space)
+    if (space<0 || !objectId.test(candidate) || /^0+$/.test(candidate) || !line.slice(space+1))
+      fail('GIT_METADATA_INVALID')
+    if (line.slice(space+1)===ref) {
+      if (commit) fail('GIT_METADATA_INVALID')
+      commit=candidate
+    }
+  }
+  return commit
+}
+
+function gitHead({path},{protectedPath}={}) {
+  const metadata=join(path,'.git')
+  const stat=fs.lstatSync(metadata,{throwIfNoEntry:false})
+  if (!stat) fail('GIT_REPOSITORY_NOT_FOUND')
+  if (stat.isSymbolicLink()) fail('UNSAFE_PATH')
+  if (!stat.isDirectory() || fs.lstatSync(join(metadata,'commondir'),{throwIfNoEntry:false}) ||
+      fs.lstatSync(join(metadata,'reftable'),{throwIfNoEntry:false})) fail('GIT_LAYOUT_UNSUPPORTED')
+  for (const name of ['objects','refs']) {
+    const dir=fs.lstatSync(join(metadata,name),{throwIfNoEntry:false})
+    if (dir?.isSymbolicLink()) fail('UNSAFE_PATH')
+    if (!dir?.isDirectory()) fail('GIT_LAYOUT_UNSUPPORTED')
+  }
+  const headPath=join(metadata,'HEAD')
+  const readHead=()=>gitText(headPath,gitHeadLimit,protectedPath).replace(/\r?\n$/,'')
+  const head=readHead()
+  const prefix='ref: refs/heads/'
+  let branch=null,commit=head
+  if (head.startsWith(prefix)) {
+    branch=head.slice(prefix.length)
+    if (!validBranch(branch)) fail('GIT_METADATA_INVALID')
+    const refPath=join(metadata,'refs','heads',...branch.split('/'))
+    const readLoose=()=>gitText(refPath,gitHeadLimit,protectedPath,true)?.replace(/\r?\n$/,'')
+    commit=readLoose()
+    if (commit===undefined) {
+      commit=packedBranch(gitText(join(metadata,'packed-refs'),packedRefsLimit,protectedPath,true),head.slice(5))
+      if (readLoose()!==undefined) fail('GIT_METADATA_CHANGED')
+    }
+    if (readHead()!==head) fail('GIT_METADATA_CHANGED')
+  }
+  if (commit!==undefined && (!objectId.test(commit) || /^0+$/.test(commit))) fail('GIT_METADATA_INVALID')
+  return {state:branch?(commit?'branch':'unborn'):'detached',branch,commit:commit??null,
+    objectFormat:commit?(commit.length===40?'sha1':'sha256'):null}
+}
+
 function read({path,offset=0,length=8192,encoding='utf8'}) {
   return file(path,(fd,{size})=>{
     const buf=bytes(fd,Math.min(offset,size),length)
@@ -133,7 +233,119 @@ function hash({path}) {
   })
 }
 
-function walk({path,query,limit=50},protectedPath) {
+function logVersion(stat) {
+  return digest([stat.dev,stat.ino,stat.size,stat.mtimeNs,stat.ctimeNs].join(':'))
+}
+
+function currentLog(path,fd) {
+  const stat=fs.fstatSync(fd,{bigint:true})
+  const named=fs.lstatSync(path,{bigint:true,throwIfNoEntry:false})
+  const version=logVersion(stat)
+  if (!named?.isFile() || logVersion(named)!==version) fail('LOG_CHANGED')
+  const size=Number(stat.size)
+  if (!Number.isSafeInteger(size)) fail('FILE_TOO_LARGE')
+  return {version,size}
+}
+
+function logPosition(cursor,scope,version,size) {
+  if (cursor===undefined) return {offset:0,lineStart:null}
+  const match=/^([a-f0-9]{64}):([a-f0-9]{64}):(0|[1-9][0-9]{0,15}):(-|0|[1-9][0-9]{0,15})$/.exec(cursor)
+  if (!match || match[0]!==cursor || match[2]!==scope) fail('INVALID_LOG_CURSOR')
+  if (match[1]!==version) fail('LOG_CHANGED')
+  const offset=Number(match[3])
+  const lineStart=match[4]==='-'?null:Number(match[4])
+  if (!Number.isSafeInteger(offset) || offset>size || (lineStart!==null && lineStart>=offset))
+    fail('INVALID_LOG_CURSOR')
+  return {offset,lineStart}
+}
+
+function logSeverity(text) {
+  const prefix=/^[ \t]*(?:\[([a-z]+)\]|([a-z]+)(?=[: \t]|$))/i.exec(text)
+  const level=(prefix?.[1]??prefix?.[2])?.toLowerCase()
+  return level==='warning'?'warn':logSeverities.includes(level)?level:null
+}
+
+// Consume only complete LF/CRLF records. The cursor carries the start of any
+// oversized line being skipped, so a later page never interprets its suffix as a record.
+function readLog({path,contains,severity,maxBytes=16384,maxLines=50,cursor},{fitsResponse}={}) {
+  return file(path,fd=>{
+    const {version,size}=currentLog(path,fd)
+    const scope=digest(JSON.stringify([path,contains,severity]))
+    const initial=logPosition(cursor,scope,version,size)
+    const start=initial.offset
+    const state={...initial,scannedLines:0,skippedLongLines:0}
+    const boundary=initial.lineStart??start
+    const validBoundary=boundary===0 || bytes(fd,boundary-1,1)[0]===10
+    const requested=Math.min(maxBytes,size-start)
+    const chunk=bytes(fd,start,requested)
+    if (chunk.length!==requested || currentLog(path,fd).version!==version) fail('LOG_CHANGED')
+    if (!validBoundary) fail('INVALID_LOG_CURSOR')
+
+    const matches=[]
+    let position=0, incompleteTail=null
+    while (position<chunk.length && state.scannedLines<maxLines) {
+      const newline=chunk.indexOf(10,position)
+      if (newline===-1) {
+        if (start+chunk.length===size) {
+          const offset=state.lineStart??state.offset
+          incompleteTail={offset,bytes:size-offset}
+          state.offset=size
+        } else if (position===0) {
+          state.lineStart ??= state.offset
+          state.offset=start+chunk.length
+        }
+        break
+      }
+      const offset=state.offset
+      const endOffset=start+newline+1
+      if (state.lineStart!==null) {
+        state.skippedLongLines++
+        state.lineStart=null
+      } else {
+        const end=chunk[newline-1]===13?newline-1:newline
+        const text=decode(chunk.subarray(position,end))
+        const level=logSeverity(text)
+        if ((contains===undefined || text.includes(contains)) && (severity===undefined || severity===level))
+          matches.push({line:{offset,endOffset,severity:level,text},before:{...state}})
+      }
+      state.scannedLines++
+      state.offset=endOffset
+      position=newline+1
+    }
+
+    function page(lines,position,stopReason,tail=null) {
+      const eof=position.offset===size
+      const nextCursor=eof?null:`${version}:${scope}:${position.offset}:${position.lineStart??'-'}`
+      return {
+        lines,scannedBytes:position.offset-start,scannedLines:position.scannedLines,
+        skippedLongLines:position.skippedLongLines,incompleteTail:tail,eof,
+        truncated:stopReason!==null || position.skippedLongLines>0,stopReason,nextCursor
+      }
+    }
+    const reason=incompleteTail?'incomplete_tail':state.offset===size?null:
+      state.scannedLines===maxLines?'line_limit':'byte_limit'
+    const result=page(matches.map(match=>match.line),state,reason,incompleteTail)
+    if (!fitsResponse || fitsResponse(result) || !matches.length) return result
+
+    // Page at the next unreturned matching record. If its text alone cannot
+    // fit, expose the original byte range for file.read and make progress.
+    let best, low=1, high=matches.length-1
+    while (low<=high) {
+      const count=Math.floor((low+high)/2)
+      const candidate=page(matches.slice(0,count).map(match=>match.line),matches[count].before,'response_limit')
+      if (fitsResponse(candidate)) {
+        best=candidate
+        low=count+1
+      } else high=count-1
+    }
+    if (best) return best
+    const {offset,endOffset,severity:level}=matches[0].line
+    return page([{offset,endOffset,severity:level,textOmitted:true}],matches[1]?.before??state,
+      'response_limit',matches.length===1?incompleteTail:null)
+  })
+}
+
+function walk({path,query,limit=50},{protectedPath}={}) {
   const queue=[path], results=[]
   let scanned=0, skipped=0
   const result=truncated=>({[query?'matches':'entries']:results,truncated,scanned,skipped})
@@ -441,6 +653,8 @@ export const tools=[
     encoding:{...string(6),enum:['utf8','base64']}
   },['path'],read),
   tool('file.hash','Hash file','Compute the SHA-256 digest of a regular file.',{path},['path'],hash),
+  tool('log.read','Read filtered log lines','Read complete UTF-8 lines with optional literal and severity filters.',logProperties,['path'],readLog),
+  tool('git.head','Git checkout identity','Read the current branch and commit ID from a local Git checkout.',{path},['path'],gitHead),
   tool('directory.list','List directory','List up to 100 immediate entries.',{path,limit},['path'],walk),
   tool('file.search','Search filenames','Find names containing query recursively, scanning up to 4096 entries.',
     {path,query:string(256),limit},['path','query'],walk),

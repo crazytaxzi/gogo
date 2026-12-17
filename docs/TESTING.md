@@ -15,14 +15,15 @@ New-Item -ItemType Directory -Path $run | Out-Null
 $env:TEMP = $run
 $env:TMP = $run
 $tests = @(
-    'app', 'catalog', 'check', 'config-web', 'console', 'desktop-status', 'enrollment', 'incidents',
+    'app', 'catalog', 'check', 'config-web', 'console', 'desktop-status', 'enrollment', 'git', 'incidents',
     'job-api', 'jobs',
-    'link', 'operations', 'owner-parity', 'peer', 'protocol', 'reconcile', 'settings',
+    'link', 'logs', 'native-reads', 'operations', 'owner-parity', 'peer', 'protocol', 'reconcile', 'settings',
     'toolbox-app', 'toolbox-web', 'tools', 'ui'
 ) | ForEach-Object { "test/$_.test.mjs" }
 node --test $tests
 node --test test/operations.test.mjs test/reconcile.test.mjs test/catalog.test.mjs
 node --test test/jobs.test.mjs test/job-api.test.mjs
+node --test test/native-reads.test.mjs test/logs.test.mjs test/git.test.mjs
 ```
 
 The tests use local child processes, temporary state, fault injection and loopback listeners. The enrollment and peer suites require Windows PowerShell and CNG to create disposable credentials. On Windows one POSIX permission test is expected to skip. Inspect any other skip, failure or cancellation. A zero exit status on the local suite says nothing about external accounts or real network failover.
@@ -32,6 +33,8 @@ The tests use local child processes, temporary state, fault injection and loopba
 [Local toolbox](Toolbox.md) describes the index fixture, ranked comparisons and a terminated rebuild. [Native file rehearsal](Rehearsal.md) gives the Windows verifier invocation. The source checkpoint passed on two physical Windows PCs using separate NTFS fixtures with verified cleanup. Run it independently on each target and record the exact source or payload under test.
 
 The [local jobs](Jobs.md) suites exercise worker and scheduler recovery, bounded admission, cancellation, application receipt replay and foreground health reads while hashing. Run them with disposable local files and state. Installed lifecycle and remote job handoff remain separate qualification work.
+
+[Native read workflows](NativeReads.md) exercises the standalone worker through real stdio in both MCP profiles. The regression checks file metadata, hashes, range reconstruction, bounded listing and filename search, and refusal of unsupported inputs. The dedicated log and Git tests use disposable fixtures to check log filters and continuation, and Git HEAD metadata and invalid layouts.
 
 ## Windows desktop
 

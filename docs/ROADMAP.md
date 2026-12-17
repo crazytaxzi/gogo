@@ -27,7 +27,7 @@ Installed qualification continues in C01 and J03. See [verification](TESTING.md)
 
 ## Capabilities, routing and continuity
 
-- [ ] **D04** — Qualify supported native file, process, service, network, development and media workflows with observable effects and recovery.
+- [ ] **D04** — Complete native file, process, service, network, development and media workflows with observable effects and recovery. [Native reads](NativeReads.md) cover binary and text ranges, filename search, filtered local logs and Git HEAD metadata. Installed identity, cross-drive checks, transfer recovery and broader providers remain open.
 - [ ] **D05** — Qualify Chrome and Firefox in managed and signed-in sessions, including navigation, scoped reads, input, transfers, recording, replay and stale references.
 - [ ] **D06** — Qualify OBS scene, stream and recording controls on isolated targets with verified outcomes.
 - [ ] **D07** — Qualify Photoshop document and layer operations, undo, export and controlled script execution on disposable work.

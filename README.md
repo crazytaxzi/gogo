@@ -74,6 +74,7 @@ For disposable examples, stop all processes using the state directory. Remove on
 - [MCP reference](docs/INTERFACES.md) covers both profiles, request examples, handler inputs and file recovery.
 - [Local jobs](docs/Jobs.md) explains the queue, cancellation and restart limits. Try the [job RPC examples](docs/INTERFACES.md#local-hash-jobs) with a disposable file.
 - [Local toolbox](docs/Toolbox.md) covers the catalog editor, comment-based enablement and index rebuild checks.
+- [Native read workflows](docs/NativeReads.md) covers verified file ranges, filename search, filtered logs and Git HEAD inspection.
 - [Native file rehearsal](docs/Rehearsal.md) covers file staging, recovery and live effects.
 - [Build and verification](docs/TESTING.md) covers explicit test commands, Windows builds, replay checks and troubleshooting.
 - [Offline Windows engineering build](build/OfflinePackage.md) describes the reviewed inputs and checks for an unsigned, file-only MSI. It does not install or register a working service.

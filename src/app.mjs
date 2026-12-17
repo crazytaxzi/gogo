@@ -24,6 +24,11 @@ const operationId = {...string,pattern:'^[a-zA-Z0-9_-]{1,128}$'}
 const limit = {type:'integer',minimum:1,maximum:50}
 const offset = {type:'integer',minimum:0,maximum:Number.MAX_SAFE_INTEGER}
 const io = new Map(tools.map(tool=>[tool.id,tool]))
+// These published native roots precede extensible registration. Keep their
+// seed revisions fixed, including the original catalog management enum order.
+const publishedNativeIds = ['system.info','file.inspect','file.read','file.hash','directory.list','file.search',
+  'file.stage','file.apply','file.rollback','file.recover','file.discard']
+const publishedNative = new Set(publishedNativeIds)
 const id = {...string,maxLength:160,pattern:'^(?!(?:remote|host)\\.)[a-z][a-z0-9_]*(?:\\.[a-z][a-z0-9_]*)*$'}
 const expectedRevision = {...string,pattern:'^[a-f0-9]{64}$'}
 const localOwner = 'local-owner'
@@ -81,6 +86,15 @@ function matchesLocal(row,query) {
 
 function bindDefinition(fields) {
   return {...fields,inputSchema:io.get(fields.handler).inputSchema}
+}
+
+function catalogSeed({id,title,description,handler,inputSchema}) {
+  if (id==='catalog.create' || id==='catalog.edit') {
+    const {properties}=inputSchema
+    inputSchema={...inputSchema,properties:{...properties,
+      handler:{...properties.handler,enum:publishedNativeIds}}}
+  }
+  return {id,title,description,handler,inputSchema}
 }
 
 // Only evaluate our own closed schemas. Catalog data cannot introduce validation code.
@@ -254,16 +268,19 @@ function verifyCatalog(packet,handlers,internal) {
     const entry = change?.definition
     check(record(entry) && typeof entry.id==='string' && !/^(host|remote)\./.test(entry.id),
       'INVALID_IMPORT')
-    const local = handlers.get(entry.handler)
-    check(local && isDeepStrictEqual(entry.inputSchema,local.inputSchema),'INVALID_IMPORT')
     const seed = handlers.get(entry.id)
     if (seed && change.parents?.length===0) {
-      const {id,title,description,handler,inputSchema} = seed
-      check(missing.delete(id) && isDeepStrictEqual(entry,{id,title,description,handler,inputSchema}),
-        'INVALID_IMPORT')
-    } else {
-      check(!internal.has(entry.id) && !internal.has(entry.handler),'INVALID_IMPORT')
+      if (internal.has(entry.id) || publishedNative.has(entry.id)) {
+        check(missing.delete(entry.id) && isDeepStrictEqual(entry,catalogSeed(seed)),'INVALID_IMPORT')
+        continue
+      }
+      // Before this native handler was introduced, the owner could already use
+      // the same catalog ID. Keep that history, including deletion records.
+      missing.delete(entry.id)
     }
+    const local = handlers.get(entry.handler)
+    check(local && !internal.has(entry.id) && !internal.has(entry.handler) &&
+      isDeepStrictEqual(entry.inputSchema,local.inputSchema),'INVALID_IMPORT')
   }
   check(missing.size===0,'INVALID_IMPORT')
 }
@@ -306,9 +323,10 @@ export function createApp(options) {
         const handlers = new Map([...io,...internal])
         const catalog = new Catalog(path('catalog'),machine,[...handlers.keys()])
         stores.push(catalog)
-        for (const {id,title,description,handler,inputSchema} of handlers.values()) {
+        for (const tool of handlers.values()) {
+          const {id}=tool
           if (catalog.get(id)) continue
-          try { catalog.put({id,title,description,handler,inputSchema}) }
+          try { catalog.put(catalogSeed(tool)) }
           catch (error) {
             if (error.code!=='STALE_REVISION' || !catalog.get(id)) throw error
           }
@@ -456,11 +474,11 @@ export function createApp(options) {
         checkEditable(args.id)
       if (args.path && isAbsolute(args.path)) check(!protectedPath(args.path),'PROTECTED_STATE')
     }
-    async function invokeRead(tool,args) {
+    async function invokeRead(tool,args,fitsResponse) {
       check(tool.readOnly,'READ_ONLY_REQUIRED')
       checkToolArgs(tool,args)
       if (tool.id==='job.status') return {...jobs.status(args.jobId,localOwner),controls:jobControls()}
-      const result=await tool.invoke(args,internal.has(tool.id)?catalog:{protectedPath})
+      const result=await tool.invoke(args,internal.has(tool.id)?catalog:{protectedPath,fitsResponse})
       return tool.id==='system.info'?{...result,machine}:result
     }
     const protectedIds=new Set(internal.keys())
@@ -594,7 +612,7 @@ export function createApp(options) {
         inputSchema:structuredClone(tool.id==='catalog.edit'?
           {type:'object',oneOf:[tool.inputSchema,taggedImportInput]}:tool.inputSchema)}
       if (mode==='read') {
-        const result=await invokeRead(tool,args)
+        const result=await invokeRead(tool,args,fitsResponse)
         if (fitsResponse && id==='catalog.list') {
           return boundedList(result,'items',args.offset??0,fitsResponse,
             ({id,revision,enabled,conflict,deleted})=>({id,revision,enabled,conflict,deleted,detailsOmitted:true}))
