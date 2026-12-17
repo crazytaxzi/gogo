@@ -119,11 +119,16 @@ async function protocol(t,compact) {
     clientInfo:{name:'docker-fixture',version:'1'}})
   assert.equal(hello.result?.protocolVersion,'2025-11-25')
   await app.handle({jsonrpc:'2.0',method:'notifications/initialized'})
-  return (mode,args={},maxResponseBytes)=>request('tools/call',{
+  const invoke=(mode,args={},maxResponseBytes)=>request('tools/call',{
     name:'capabilities.'+(compact && mode!=='search'?'define':mode),
     arguments:mode==='search'?args:{ref,...(compact && {mode}),...(mode!=='describe' && {args}),
       ...(mode==='run' && {target:machine,operationId:'docker-read-only'}),...(maxResponseBytes && {maxResponseBytes})}
   })
+  invoke.read=(reference,args={})=>request('tools/call',{
+    name:'capabilities.'+(compact?'define':'read'),
+    arguments:{ref:reference,...(compact && {mode:'read'}),args}
+  })
+  return invoke
 }
 
 function result(reply,code) {
@@ -195,6 +200,34 @@ for (const compact of [false,true]) {
     assert.equal(calls.length,pages+3,'Docker reads retried or used the wrong number of snapshots')
     endpoint(calls)
   })
+}
+
+const turn=()=>new Promise(resolve=>setImmediate(resolve))
+
+for (const compact of [false,true]) {
+  const profile=compact?'compact':'standard'
+  test(`a pending Docker outage leaves unrelated providers usable in the ${profile} profile`,
+    {skip:!supported},async t=>{
+      let held, healthy=false
+      const calls=transport(t,call=>{
+        if (healthy) call.respond({headers:{'content-length':'2'},chunks:[body([])]})
+        else held=call
+      })
+      const call=await protocol(t,compact)
+      const pending=call('read')
+      await turn()
+      assert.ok(held && calls.length===1,'Docker outage fixture did not hold one request')
+      const info=result(await call.read('host.system.info'))
+      assert.equal(info.machine,machine,'unrelated provider returned the wrong machine')
+      assert.equal(typeof info.platform,'string','unrelated provider did not complete')
+      assert.equal(calls.length,1,'unrelated provider read touched Docker transport')
+      held.fail('ECONNREFUSED')
+      result(await pending,'DOCKER_UNAVAILABLE')
+      healthy=true
+      assert.deepEqual(result(await call('read')),{items:[],nextOffset:null})
+      assert.equal(calls.length,2,'Docker provider did not recover after the isolated outage')
+      endpoint(calls)
+    })
 }
 
 test('docker.list refuses transport failures and recovers without retrying',{skip:!supported},async t=>{

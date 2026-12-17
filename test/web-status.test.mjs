@@ -171,6 +171,10 @@ async function protocol(t,compact) {
     call:(mode,args={})=>request('tools/call',{name:'capabilities.'+(compact?'define':mode),arguments:{
       ref,...(compact && {mode}),...(mode!=='describe' && {args}),
       ...(mode==='run' && {target:machine,operationId:'web-read-only'})}}),
+    read:(reference,args={})=>request('tools/call',{
+      name:'capabilities.'+(compact?'define':'read'),
+      arguments:{ref:reference,...(compact && {mode:'read'}),args}
+    }),
     configure(value) {
       const {revision,values}=app.settings.config.current()
       app.settings.config.save({revision,values:{...values,endpoint:value,
@@ -345,6 +349,13 @@ test('web.status limits concurrent checks process-wide and isolates app shutdown
   const first=left.call('read'), second=right.call('read')
   await turn()
   assert.ok(fixture.requests.length===2 && fixture.queries.length===2,'concurrency fixture did not reach both HTTPS requests')
+  for (const [side,label] of [[left,'standard'],[right,'compact']]) {
+    const info=rpcResult(await side.read('host.system.info'))
+    assert.equal(info.machine,machine,label+' unrelated provider returned the wrong machine')
+    assert.equal(typeof info.platform,'string',label+' unrelated provider did not complete')
+  }
+  assert.ok(fixture.requests.length===2 && fixture.queries.length===2,
+    'unrelated provider reads changed the pending web requests')
   rpcResult(await right.call('read'),'WEB_BUSY')
   assert.ok(fixture.requests.length===2 && fixture.queries.length===2,'busy check reached the network')
   const leftRequest=fixture.requests.find(call=>call.route===inputs[0])

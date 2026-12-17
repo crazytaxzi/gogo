@@ -2,6 +2,8 @@
 
 This baseline covers the 34 native handlers exported by the worker. Use `host.` before the IDs below to address their default names on the local installation. Describe a reference to check its active handler, schema and readiness. Use an isolated fixture for manual checks, with paths the worker account can access. Follow [Native read workflows](NativeReads.md) for paging and provider limits and [Write claims and recovery](WriteSafety.md) for operation IDs, replay and recovery.
 
+Source fault-injection checks hold web or Docker work pending in both MCP profiles while an unrelated local provider completes, then verify the failed provider recovers on a later call. These fixtures open no live sockets. They establish in-process isolation only; installed service identity and real-provider outage qualification remain separate gates.
+
 ## Operator checklist
 
 For a lost write reply, check the operation status on the original installation and retry the identical request under the original operation ID. If evidence is incomplete, retain the witness and filesystem proof for reconciliation before issuing another write.
