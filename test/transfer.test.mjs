@@ -225,7 +225,15 @@ test('one inbound and outbound slot and one destination claim are enforced', t =
     destination: { path: 'D:\\two.bin' }
   });
   const second = claim(secondSpec, { operationId: 'transfer-op-2' });
-  assert.throws(() => inbound.acceptIncoming({ ...second, localPin: pinB, peerPin: pinA }), { code: 'TRANSFER_BUSY' });
+  const blocked={ ...second, localPin: pinB, peerPin: pinA };
+  assert.throws(() => inbound.acceptIncoming(blocked), { code: 'TRANSFER_BUSY' });
+  const denied=inbound.refuseIncoming(blocked,'TRANSFER_BUSY');
+  assert.equal(denied.receipt.code,'TRANSFER_BUSY');
+  assert.equal(denied.claimKey,null);
+  assert.deepEqual(inbound.inspect(first.transferId),accepted);
+  const restored=f.open('Borealis_2');
+  assert.deepEqual(restored.acceptIncoming(blocked),denied);
+  assert.deepEqual(restored.inspect(first.transferId),accepted);
 
   const g = fixture(t);
   const out = g.open('Atlas-7');

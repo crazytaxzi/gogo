@@ -154,7 +154,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS transfer_destination_claim ON transfers(claim_
     const req={...input,direction,sourcePin,destinationPin,sourceMachine:input.spec.source.machine,destinationMachine:input.spec.destination.machine,specDigest:transferSpecDigest(input.spec)};
     check(input.transferId===deriveTransferId({operationId:req.operationId,owner:req.owner,sourceMachine:req.sourceMachine,destinationMachine:req.destinationMachine,sourcePin,destinationPin,specDigest:req.specDigest}),'TRANSFER_CONFLICT');
     check((direction==='OUT'?req.sourceMachine:req.destinationMachine)===this.#machine,'TARGET_MISMATCH');
-    check(!this.#protected(req.spec.source.path)&&!this.#protected(req.spec.destination.path),'PROTECTED_STATE');return req
+    return req
+  }
+  #checkPaths(q){
+    check(!this.#protected(q.spec.source.path)&&!this.#protected(q.spec.destination.path),'PROTECTED_STATE')
   }
   #same(r,q){return ['transferId','operationId','owner','direction','sourceMachine','destinationMachine','localPin','peerPin','sourcePin','destinationPin','specDigest'].every(k=>r[k]===q[k])&&same(r.spec,q.spec)}
   #existing(q){
@@ -164,25 +167,44 @@ CREATE UNIQUE INDEX IF NOT EXISTS transfer_destination_claim ON transfers(claim_
     check(!m||m.transfer_id===q.transferId,'TRANSFER_CONFLICT');return null
   }
   #slot(direction){return this.#db.prepare("SELECT transfer_id FROM transfers WHERE direction=? AND state IN ('OFFERED','ACCEPTED','SENDING','RECEIVING','COMMITTING','CANCEL_REQUESTED') LIMIT 1").get(direction)}
-  #insert(q,{sourceIdentity=null,claimKey=null,tempPath=null}={}){
+  #insert(q,{sourceIdentity=null,claimKey=null,tempPath=null,refusal=null}={}){
     const at=now();
     try{this.#db.prepare(`INSERT INTO transfers(transfer_id,operation_id,owner,direction,source_machine,destination_machine,local_pin,peer_pin,source_pin,destination_pin,spec_digest,spec_json,state,offset,prefix_sha256,source_identity,claim_key,temp_path,receipt_json,result_delivered,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,0,?,?)`).run(q.transferId,q.operationId,q.owner,q.direction,q.sourceMachine,q.destinationMachine,q.localPin,q.peerPin,q.sourcePin,q.destinationPin,q.specDigest,JSON.stringify(q.spec),'OFFERED',0,prefixSha256(Buffer.alloc(0)),sourceIdentity===null?null:JSON.stringify(sourceIdentity),claimKey,tempPath,at,at)}
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)`).run(q.transferId,q.operationId,q.owner,q.direction,q.sourceMachine,q.destinationMachine,q.localPin,q.peerPin,q.sourcePin,q.destinationPin,q.specDigest,JSON.stringify(q.spec),refusal?'CANCELED':'OFFERED',0,prefixSha256(Buffer.alloc(0)),sourceIdentity===null?null:JSON.stringify(sourceIdentity),claimKey,tempPath,refusal?JSON.stringify(refusal):null,at,at)}
     catch(e){if(/UNIQUE constraint failed/i.test(String(e.message)))throw fail('TRANSFER_BUSY',e);throw e}
     return this.inspect(q.transferId)
   }
   claimOutgoing(input){
     const held=plain(input)&&tid(input.transferId)?this.inspect(input.transferId):null;if(held?.state==='HELD')throw fail('RECONCILIATION_REQUIRED');
-    const q=this.#input(input,'OUT'),old=this.#existing(q);if(old)return old;
+    const q=this.#input(input,'OUT'),old=this.#existing(q)
+    if(old?.receipt)return old
+    this.#checkPaths(q)
+    if(old)return old
     let x;try{x=this.#present(q.spec.source,null)}catch(e){if(e.code==='SOURCE_NOT_FOUND'||e.code==='SOURCE_CHANGED')throw e;if(e.code==='PROTECTED_STATE')throw e;throw fail('SOURCE_NOT_FOUND',e)}
     check(plain(x)&&x.size===q.spec.source.size&&x.sha256===q.spec.source.sha256,'SOURCE_CHANGED');check(!this.#slot('OUT'),'TRANSFER_BUSY');this.#guard(q,'claim-outgoing');
     return this.#tx(()=>this.#insert(q,{sourceIdentity:x}))
   }
+  // A valid, authenticated offer may fail before any destination is reserved.
+  // Store its final receipt in one insert, without taking a live data slot.
+  refuseIncoming(input,code){
+    check(['PROTECTED_STATE','DESTINATION_EXISTS','TRANSFER_BUSY'].includes(code))
+    const q=this.#input(input,'IN')
+    this.#guard(q,'refuse-incoming')
+    return this.#tx(()=>{
+      const old=this.#existing(q)
+      if(old){check(old.receipt,'TRANSFER_CONFLICT');return old}
+      const refusal=this.#receipt({...q,offset:0},'failed',code)
+      return this.#insert(q,{refusal})
+    })
+  }
   acceptIncoming(input){
     const held=plain(input)&&tid(input.transferId)?this.inspect(input.transferId):null;if(held?.state==='HELD')throw fail('RECONCILIATION_REQUIRED');
-    const q=this.#input(input,'IN'),old=this.#existing(q);if(old)return TERMINAL.includes(old.state)?old:this.resume(q.transferId);
+    const q=this.#input(input,'IN'),old=this.#existing(q)
+    if(old?.receipt)return old
+    this.#checkPaths(q)
+    if(old)return this.resume(q.transferId)
     check(!this.#slot('IN'),'TRANSFER_BUSY');let d;
-    try{d=this.#dest.claimDestination(q.spec.destination,q.transferId,leaf(q.spec.destination.path))}catch(e){if(e.code==='DESTINATION_EXISTS'||e.code==='PROTECTED_STATE')throw e;throw fail('PROTECTED_STATE',e)}
+    try{d=this.#dest.claimDestination(q.spec.destination,q.transferId,leaf(q.spec.destination.path))}catch(e){if(['DESTINATION_EXISTS','PROTECTED_STATE','TRANSFER_BUSY'].includes(e.code))throw e;throw fail('PROTECTED_STATE',e)}
     check(exact(d,['claimKey','tempPath','parentIdentity'])&&typeof d.claimKey==='string'&&d.claimKey&&typeof d.tempPath==='string'&&d.tempPath,'PROTECTED_STATE');
     this.#guard({...q,claimKey:d.claimKey},'claim-incoming');let r;
     try{r=this.#tx(()=>this.#insert(q,{claimKey:d.claimKey,tempPath:d.tempPath}))}catch(e){try{this.#dest.cleanup({...q,tempPath:d.tempPath})}catch{}throw e}

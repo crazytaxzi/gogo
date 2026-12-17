@@ -14,11 +14,11 @@ const spec={source:{machine:'East',path:'C:\\source.bin',size:data.length,sha256
   destination:{machine:'West',path:'D:\\copy.bin'},mode:'create'}
 const request={ref:'remote.file.transfer',target:'West',operationId:'copy-1',args:spec}
 const pinA='a'.repeat(64),pinB='b'.repeat(64)
-function pair(t,readSource=()=>data){
+function pair(t,readSource=()=>data,admit=()=>{}){
   let contents=Buffer.alloc(0),commits=0,appends=0
   const source=new Transfers(':memory:','East',{assertPresent:()=>({size:data.length,sha256,identity:42})})
   const dest=new Transfers(':memory:','West',{destination:{
-    claimDestination(){return {claimKey:'v:1:COPY.BIN',tempPath:'isolated',parentIdentity:'v:1'}},
+    claimDestination(){admit();return {claimKey:'v:1:COPY.BIN',tempPath:'isolated',parentIdentity:'v:1'}},
     resume(){return contents},readTemp(){return contents},
     append(row,offset,b){assert.equal(offset,contents.length);appends++;contents=Buffer.concat([contents,b])},
     cleanup(){contents=Buffer.alloc(0)},
@@ -82,6 +82,32 @@ test('bad chunk digest cannot reach the destination provider',{timeout:3000},asy
   assert.equal(f.appends,0)
   assert.equal(f.commits,0)
 })
+for(const reason of ['PROTECTED_STATE','DESTINATION_EXISTS','TRANSFER_BUSY']){
+  test('receiver refusal preserves the link and both peers replay '+reason,{timeout:5000},async t=>{
+    let calls=0
+    const f=pair(t,()=>data,()=>{
+      if(++calls===1)throw Object.assign(new Error(reason),{code:reason})
+    })
+    const a=await f.open()
+    await assert.rejects(a.left.start(request),{code:reason})
+    const id=a.frames.find(frame=>frame.kind==='transfer.offer').transferId
+    const refused=f.dest.inspect(id)
+    assert.equal(refused.receipt.state,'failed')
+    assert.equal(refused.receipt.code,reason)
+    assert.equal(refused.claimKey,null)
+    assert.equal(refused.tempPath,null)
+    assert.deepEqual(f.source.inspect(id).receipt,refused.receipt)
+    await assert.rejects(a.left.start(request),{code:reason})
+    assert.equal(calls,1)
+    assert.equal(f.appends,0)
+    assert.equal(f.commits,0)
+    const next=await a.left.start({...request,operationId:'retry-after-refusal'})
+    assert.equal(next.state,'completed')
+    assert.equal(f.dest.inspect(id).resultDelivered,true)
+    assert.equal(calls,2)
+    assert.equal(f.commits,1)
+  })
+}
 for(const cut of ['none','transfer.ack','transfer.result','result-ack']){
   test('authenticated adapter roundtrip with interruption at '+cut,{timeout:8000},async t=>{
     const f=pair(t)

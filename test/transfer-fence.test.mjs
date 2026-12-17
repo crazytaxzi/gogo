@@ -31,7 +31,7 @@ test('public transfer input is closed before routing or source access',async t=>
   await assert.rejects(app.dispatch('capabilities.run',{...request,args:{...spec,method:'other'}}),{code:'INVALID_TRANSFER'})
   await assert.rejects(app.dispatch('capabilities.run',request),{code:'PEER_UNAVAILABLE'})
 })
-test('pinned TLS admission and replacement hold survive reopening',{skip:process.platform!=='win32'},async t=>{
+async function activeTransfer(t){
   const {open,root}=setup(t)
   const a=identity('East'),b=identity('West'),c=identity('South')
   const east=open(),west=open('West')
@@ -50,6 +50,10 @@ test('pinned TLS admission and replacement hold survive reopening',{skip:process
     sourcePin:localPin,destinationPin:peerPin,specDigest:transferSpecDigest(spec)})
   try{original.claimOutgoing({operationId,owner,localPin,peerPin,transferId,spec})}
   finally{original.close()}
+  return {east,open,root,a,b,c,one,transferId,file}
+}
+test('pinned TLS admission and replacement hold survive reopening',{skip:process.platform!=='win32'},async t=>{
+  const {east,open,a,b,c,one,transferId,file}=await activeTransfer(t)
   east.enroll(a.member,c.member,b.pin)
   assert.equal(one.status().connected,false)
   await east.close()
@@ -63,3 +67,47 @@ test('pinned TLS admission and replacement hold survive reopening',{skip:process
   renameSync(file,file+'.old')
   assert.throws(()=>open(),{code:'RECONCILIATION_REQUIRED'})
 })
+
+for(const boundary of ['before-hold','after-hold','after-enrollment']){
+  test('interrupted peer replacement at '+boundary,{skip:process.platform!=='win32'},async t=>{
+    const {east,open,root,a,b,c,transferId,file}=await activeTransfer(t)
+    const witness=join(root,'East.write-witness.sqlite')
+    const replace=()=>east.enroll(a.member,c.member,b.pin)
+    // Each failure spans separate durable stores. Reopening must not revive retired work.
+    if(boundary==='after-hold'){
+      const original=Transfers.prototype.holdStaleEnrollment
+      const hook=t.mock.method(Transfers.prototype,'holdStaleEnrollment',function(pins){
+        original.call(this,pins)
+        throw new Error('interrupted')
+      })
+      try{assert.throws(replace,/interrupted/)}finally{hook.mock.restore()}
+    }else{
+      const before=boundary==='before-hold'
+      const db=new DatabaseSync(before?file:witness)
+      try{
+        const target=before?"transfers WHEN NEW.state='HELD'":"transfer_guard WHEN NEW.pending IS NULL"
+        db.exec("CREATE TRIGGER interrupt BEFORE UPDATE ON "+target+" BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+        assert.throws(replace,/interrupted/)
+        db.exec('DROP TRIGGER interrupt')
+      }finally{db.close()}
+    }
+    await east.close()
+    const fresh=open()
+    const held=new DatabaseSync(file,{readOnly:true})
+    try{
+      const row=held.prepare('SELECT state FROM transfers WHERE transfer_id=?').get(transferId)
+      assert.equal(row.state,'HELD')
+    }finally{held.close()}
+    if(boundary!=='after-enrollment'){
+      assert.throws(()=>fresh.attachPeer({input:new PassThrough(),output:new PassThrough(),credential:control(a,b)}),
+        {code:'RECONCILIATION_REQUIRED'})
+      fresh.enroll(a.member,c.member,b.pin)
+    }
+    const guard=new DatabaseSync(witness,{readOnly:true})
+    try{
+      const row=guard.prepare('SELECT pending,peer_pin FROM transfer_guard').get()
+      assert.equal(row.pending,null)
+      assert.equal(row.peer_pin,pin(c))
+    }finally{guard.close()}
+  })
+}

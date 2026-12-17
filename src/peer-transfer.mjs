@@ -92,7 +92,13 @@ export function peerTransfer({machine,peer,localPin,peerPin,ledger,owner,guarded
   function offer(f){
     const {transferId,operationId,owner,spec}=f
     requireValue(f.specDigest===transferSpecDigest(spec),'TRANSFER_CONFLICT')
-    const row=current(ledger.acceptIncoming({transferId,operationId,owner,spec,localPin,peerPin}))
+    const input={transferId,operationId,owner,spec,localPin,peerPin}
+    let row
+    try{row=current(ledger.acceptIncoming(input))}
+    catch(e){
+      if(!['PROTECTED_STATE','DESTINATION_EXISTS','TRANSFER_BUSY'].includes(e.code))throw e
+      row=current(ledger.refuseIncoming(input,e.code))
+    }
     if(row.receipt)return sendResult(row)
     if(row.offset===row.spec.source.size)return commit(row)
     enqueue(row,'accept',{offset:row.offset,prefixSha256:row.prefixSha256})
