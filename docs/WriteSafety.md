@@ -74,6 +74,32 @@ Keep the stage reply and use its `stageId` with the same destination path. Assig
 
 If a stage is partial, tampered with or fails verification, retain the folder and its witness for reconciliation. Cleanup of a verified stage is a separate write. It leaves the destination bytes alone and cannot substitute for resolving an unknown apply or rollback.
 
+## Create a binary file at a new path
+
+Use `host.file.create_binary` for explicit creation at an absent destination. Rehearse in a private, writable disposable directory on the destination installation. Pass an absolute, normalized local `path` under a parent directory that already exists. The worker needs write access to that directory and a filesystem that supports hard links. The path must be free of symlinks, protected state, reserved `.twin-` components and unsafe Windows device names or aliases.
+
+Set private permissions before running the tool. The parent directory and every ancestor must remain stable and trusted through creation and any later reconciliation. Use a location where no other person or process can rename a directory in the path, redirect the path or alter the tool's private sibling files between checks. Keep those permissions in place until the operation is settled.
+
+Pass `contentBase64` as standard canonical padded base64 and `sha256` as the lowercase SHA-256 of its decoded bytes. The limits are 1,048,576 decoded bytes and 1,398,104 encoded characters. An empty string creates a zero-byte file when `sha256` is the digest of an empty buffer. When transferring from another worker, assemble and verify the entire source buffer before submitting the request as described in [Transfer bytes between local workers](#transfer-bytes-between-local-workers).
+
+Send this request to the initialized destination worker in a standard session. Replace `Destination-1` with the destination machine ID and use an absent path under your disposable directory. In a compact session, use `capabilities.define` and set `mode` to `run`.
+
+```jsonl
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capabilities.run","arguments":{"ref":"host.file.create_binary","target":"Destination-1","operationId":"transfer-create-1","args":{"path":"C:\\scratch\\new-binary.bin","contentBase64":"AP+AQSo=","sha256":"11a89792d21747aede3716425fecdcbb5c1e1564de3840e4c7caa71c195783d5"}}}}
+```
+
+The successful reply contains this `structuredContent`. The retained outcome records the same metadata.
+
+```json
+{"created":true,"sha256":"11a89792d21747aede3716425fecdcbb5c1e1564de3840e4c7caa71c195783d5","bytes":5}
+```
+
+Verify the new file with `host.file.hash` and compare its size and digest with the creation result. The worker publishes a verified, flushed sibling file through an exclusive hard link. If another writer creates the destination in the same stable directory first, the link fails and preserves that file. Directory swaps and changes to the private sibling files between filesystem checks are outside the supported workflow. Creation has no undo or delete tool. There is no stage to apply, roll back or discard. If an owner definition or deletion already uses `file.create_binary`, it keeps the catalog entry on upgrade. Describe the handler before use and bind the creation handler under a new name in the [local toolbox](Toolbox.md) if needed.
+
+For `EEXIST`, inspect the existing destination before choosing a new absent path. For `UNSAFE_PATH` or `PROTECTED_STATE`, review the path and use a separate disposable location. For `ENOENT` or `ENOTDIR`, check the parent directory. For `INVALID_INPUT` or `FILE_TOO_LARGE`, check the encoding, path syntax and size limits. For `HASH_MISMATCH`, hash the verified decoded bytes again. Use a new operation ID for a new request after any recorded refusal.
+
+If the reply disappears, check `host.operation.status` and retry the identical request under the same operation ID on the same installation. The encrypted witness binds the request and a nonce before publication. Unsealed creation can be reconciled only from a matching sibling proof, hard-link identity and verified bytes. After sealing the outcome, cleanup removes a proof only if it still matches the claim and target. For `OPERATION_UNKNOWN`, preserve the file, witness and proof and stop writing on that installation pending reconciliation. A matching target digest alone is insufficient to infer that the original operation created the file.
+
 ## Lost replies
 
 Retry the identical request on the original machine. On an acknowledged write, the worker authenticates the original result. A recorded preflight refusal for recovery or discard replays as the same refusal even if the filesystem later changes. If the OS reports a busy file during read-only preparation, the worker records `EBUSY`. Check the refusal with `operation.status`. After releasing the lock, review the current file and submit a fresh operation ID. Reusing the previous ID returns its original refusal. A busy error after the write starts can leave an unknown outcome. Reconcile that operation before trying another write.

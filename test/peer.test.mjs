@@ -314,7 +314,9 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   const gitAndDocker=['git.status','docker.list']
   const nativeReads=['network.list','media.jpeg','media.wav',...gitAndDocker]
   const binaryStage='file.stage_binary'
-  const laterHandlers=['git.head','log.read','drive.inspect','file.find','media.inspect',...inventory,...nativeReads,binaryStage]
+  const binaryCreate='file.create_binary'
+  const laterHandlers=['git.head','log.read','drive.inspect','file.find','media.inspect',...inventory,...nativeReads,
+    binaryStage,binaryCreate]
   const releasedRevisions={
     'catalog.create':'fab16c063bc4c35a7ef11d4e11ac905ebfc3a204ab270832a114c9d452d57236',
     'catalog.edit':'4c64f510b1472c003cd2fcd91c0a103b76dca05f9b823b5ea1a628b77836b276'
@@ -350,7 +352,7 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   try {
     // Check the upgrade itself before a fresh peer can supply missing seeds.
     const seeded=await list(upgraded)
-    for (const id of [...inventory,...nativeReads,binaryStage]) {
+    for (const id of [...inventory,...nativeReads,binaryStage,binaryCreate]) {
       const row=seeded.find(row=>row.id===id)
       assert.equal(row?.handler,id)
       assert.equal(row.revision,current.find(row=>row.id===id).revision)
@@ -364,6 +366,9 @@ test('published catalog seeds and owner collisions converge with a fresh native 
         assert.equal(tool.revision,revision)
         for (const handler of laterHandlers) assert.ok(schema.properties.handler.enum.includes(handler),handler)
       }
+      const creation=await app.dispatch('capabilities.describe',{ref:'host.'+binaryCreate})
+      assert.equal(creation.handler,binaryCreate)
+      assert.equal(creation.readOnly,false)
       const binary=await app.dispatch('capabilities.describe',{ref:'host.'+binaryStage})
       assert.equal(binary.handler,binaryStage)
       assert.equal(binary.readOnly,false)

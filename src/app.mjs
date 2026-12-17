@@ -10,7 +10,7 @@ import { Jobs, JobSchedulerFault, jobIdPattern } from './jobs.mjs'
 import { Operations, resolveTarget } from './operations.mjs'
 import { validId, validPeer } from './settings.mjs'
 import { createProtocol } from './protocol.mjs'
-import { tools, FileGuardRefusal, filePrecondition, filePostcondition, releaseRecoveryProof } from './tools.mjs'
+import { tools, FileGuardRefusal, checkCreateName, filePrecondition, filePostcondition, releaseRecoveryProof } from './tools.mjs'
 
 function check(ok, code='INVALID_INPUT') {
   if (!ok) throw Object.assign(new Error(code),{code})
@@ -359,7 +359,8 @@ export function createApp(options) {
     function sealOutcome(id,digest,value,at,intent) {
       const completedAt=witness.seal(id,digest,value,at)
       // A crash during cleanup leaves an authenticated outcome available to replay.
-      if (value.value?.recovered) releaseRecoveryProof(intent)
+      if (value.value?.recovered || (intent?.handler==='file.create_binary' && value.value?.created))
+        releaseRecoveryProof(intent)
       return completedAt
     }
 
@@ -475,6 +476,7 @@ export function createApp(options) {
     }
     function checkToolArgs(tool,args) {
       validate(args,tool.inputSchema)
+      if (tool.id==='file.create_binary') checkCreateName(args.path)
       if (internal.has(tool.id) && tool.id.startsWith('catalog.') && args.id)
         checkEditable(args.id)
       if (args.path && isAbsolute(args.path)) check(!protectedPath(args.path),'PROTECTED_STATE')
@@ -640,7 +642,7 @@ export function createApp(options) {
             const value=await witness.dispatch(request.operationId,operations,intent=>{
               if (input.path && isAbsolute(input.path)) check(!protectedPath(input.path),'PROTECTED_STATE')
               const provider=jobControl?jobs:tool.id.startsWith('catalog.')?catalog:tool.id==='incident.decide'?incidents:null
-              if (intent.handler==='file.recover') recoveryIntent=intent
+              if (intent.handler==='file.recover' || intent.handler==='file.create_binary') recoveryIntent=intent
               const apply=()=>invoke(input,intent)
               return provider?provider.withClaim(digest,result=>witness.sign(digest,result),apply):apply()
             })

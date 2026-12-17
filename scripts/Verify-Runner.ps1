@@ -155,7 +155,7 @@ try {
     Confirm-Checkout
     $trackedOutput = Read-Git @('ls-files', '-z', '--', ':(glob)test/*.test.mjs',
         'engineering/workspace/workspace.test.mjs', 'desktop/NuGet.Config', 'service/Service.csproj',
-        'scripts/Verify-Inventory.mjs', 'scripts/Verify-Replay.mjs')
+        'scripts/Verify-Inventory.mjs', 'scripts/Verify-Replay.mjs', 'scripts/Verify-Transfer.mjs')
     $trackedFiles = $trackedOutput.Split([char] 0, [StringSplitOptions]::RemoveEmptyEntries)
     $testFiles = @($trackedFiles | Where-Object { $_ -clike 'test/*.test.mjs' } | Sort-Object)
     Assert-Runner ($testFiles.Count -gt 0) 'NO_TEST_FILES'
@@ -251,6 +251,16 @@ if (process.platform !== 'win32' || process.arch !== 'x64' || count !== 1) proce
     $replay = Invoke-RunnerProcess $node @($localReplay, $serviceExe, '--stdio') 120
     Assert-Runner ($replay.ExitCode -eq 0) 'REPLAY_VERIFICATION_FAILED'
     Write-Output '{"stage":"packaged-replay","status":"PASS"}'
+
+    $stage = 'packaged-transfer'
+    $transferScript = 'scripts/Verify-Transfer.mjs'
+    Confirm-TrackedFile $transferScript
+    $localTransfer = Join-Path $verifierRoot 'Verify-Transfer.mjs'
+    Copy-Item -LiteralPath $transferScript -Destination $localTransfer
+    $transferResult = Invoke-RunnerProcess $node @($localTransfer, $serviceExe) 120
+    Assert-Runner ($transferResult.ExitCode -eq 0 -and
+        $transferResult.Stdout.Trim() -ceq '{"stage":"packaged-transfer","status":"PASS"}') 'TRANSFER_VERIFICATION_FAILED'
+    Write-Output '{"stage":"packaged-transfer","status":"PASS"}'
 
     $stage = 'checkout-after-verification'
     Confirm-Checkout

@@ -414,3 +414,150 @@ for (const damage of ['missing candidate','changed candidate','changed original'
     }
     checkBinaryPrivacy(options)
   })
+
+function createCrashFixture(t) {
+  const f=fixture(t)
+  const path=join(f.root,'new.bin'), sha256=binaryDigest(binaryCandidate)
+  const req=request('file.create_binary',{path,contentBase64:binaryCandidate.toString('base64'),sha256},'create')
+  const expected={created:true,sha256,bytes:binaryCandidate.length}
+  const status=app=>app.dispatch('capabilities.read',{ref:'host.operation.status',args:{operationId:req.operationId}})
+  function proof() {
+    const names=stageFolders(f.root)
+    assert.equal(names.length,1)
+    assert.match(names[0],/^\.twin-create-[a-f0-9]{64}$/)
+    return join(f.root,names[0])
+  }
+  return {...f,path,req,expected,status,proof}
+}
+
+// Exit before the exclusive link or after the witness seals, before proof cleanup.
+// Pass request data over stdin so neither binary content nor paths enter argv.
+function interruptCreate({options,req},beforeLink) {
+  const code=`
+    import fs from 'node:fs'
+    import {basename} from 'node:path'
+    import {createApp} from ${JSON.stringify(new URL('../src/app.mjs',import.meta.url).href)}
+    const [options,req,beforeLink]=JSON.parse(fs.readFileSync(0,'utf8'))
+    const app=createApp(options), link=fs.linkSync, unlink=fs.unlinkSync
+    fs.linkSync=(from,to)=>{
+      if (beforeLink && to===req.args.path) process.exit(78)
+      return link(from,to)
+    }
+    fs.unlinkSync=name=>{
+      if (!beforeLink && basename(name).startsWith('.twin-create-')) process.exit(79)
+      return unlink(name)
+    }
+    await app.dispatch('capabilities.run',req)
+  `
+  const child=spawnSync(process.execPath,['--input-type=module','-e',code],
+    {input:JSON.stringify([options,req,beforeLink]),encoding:'utf8',timeout:10000})
+  assert.equal(child.status,beforeLink?78:79,'worker did not reach the requested create boundary')
+}
+
+test('binary create replays the verified link once and never recreates a deleted destination',async t=>{
+  const {root,options,open,path,req,expected,status,proof}=createCrashFixture(t)
+  crashAfterProvider(options,req)
+  checkBinaryPrivacy(options)
+  const linked=binaryEvidence(path)
+  assert.equal(linked.digest,expected.sha256)
+  assert.equal(linked.nlink,2n)
+  assert.deepEqual(binaryEvidence(proof()),linked)
+  const app=open()
+  assert.equal((await status(app)).state,'UNKNOWN')
+  await assert.rejects(run(app,{...req,args:{...req.args,path:path+'.other'}}),{code:'OPERATION_CONFLICT'})
+  assert.deepEqual(binaryEvidence(proof()),linked)
+  assert.deepEqual(await run(app,req),expected)
+  assert.equal((await status(app)).state,'COMPLETED')
+  assert.deepEqual(stageFolders(root),[])
+  assert.deepEqual(binaryEvidence(path),{...linked,nlink:1n})
+  await app.close()
+  writeFileSync(path,'owner edit')
+  const edited=binaryEvidence(path), restarted=open()
+  assert.deepEqual(await run(restarted,req),expected)
+  assert.deepEqual(binaryEvidence(path),edited)
+  fs.unlinkSync(path)
+  assert.deepEqual(await run(restarted,req),expected)
+  assert.equal(existsSync(path),false)
+  assert.deepEqual(stageFolders(root),[])
+  await restarted.close()
+  checkBinaryPrivacy(options)
+})
+
+function substituteLinkedPair(root,path,sibling) {
+  const original=binaryEvidence(path)
+  // Keep the original inode allocated while another owner creates two new links.
+  renameSync(path,join(root,'prior.bin'))
+  renameSync(sibling,join(root,'prior.link'))
+  writeFileSync(path,binaryCandidate,{flag:'wx',mode:0o600})
+  fs.linkSync(path,sibling)
+  const replacement=binaryEvidence(path)
+  assert.notEqual(replacement.ino,original.ino)
+  assert.equal(replacement.digest,original.digest)
+  assert.equal(replacement.nlink,2n)
+  assert.deepEqual(binaryEvidence(sibling),replacement)
+}
+
+for (const damage of ['competing creator','missing proof','wrong nonce','owner edit','unrelated identical proof',
+  'missing target','substituted linked pair'])
+  test('binary create remains unknown after a crash with '+damage,async t=>{
+    const f=createCrashFixture(t)
+    const {root,options,open,path,req,status,proof}=f
+    if (damage==='competing creator') interruptCreate(f,true)
+    else crashAfterProvider(options,req)
+    const sibling=proof()
+    if (damage==='competing creator') writeFileSync(path,binaryCandidate,{flag:'wx'})
+    if (damage==='missing proof') fs.unlinkSync(sibling)
+    if (damage==='wrong nonce') renameSync(sibling,sibling.slice(0,-1)+(sibling.endsWith('0')?'1':'0'))
+    if (damage==='owner edit') writeFileSync(path,Buffer.alloc(binaryCandidate.length))
+    if (damage==='missing target') fs.unlinkSync(path)
+    if (damage==='substituted linked pair') substituteLinkedPair(root,path,sibling)
+    if (damage==='unrelated identical proof') {
+      // Both inodes have the right bytes and link count. Only their identities differ.
+      renameSync(sibling,join(root,'original.link'))
+      writeFileSync(sibling,binaryCandidate,{flag:'wx',mode:0o600})
+      fs.linkSync(sibling,join(root,'unrelated.link'))
+      assert.notEqual(binaryEvidence(path).ino,binaryEvidence(sibling).ino)
+    }
+    const evidence=()=>[existsSync(path)?binaryEvidence(path):null,
+      stageFolders(root).sort().map(name=>[name,binaryEvidence(join(root,name))])]
+    const before=evidence()
+    for (let attempt=0;attempt<2;attempt++) {
+      const app=open()
+      await assert.rejects(run(app,req),{code:'OPERATION_UNKNOWN'})
+      assert.equal((await status(app)).state,'UNKNOWN')
+      await assert.rejects(run(app,{...req,operationId:'fresh'}),{code:'RECONCILIATION_REQUIRED'})
+      assert.deepEqual(evidence(),before)
+      await app.close()
+    }
+    checkBinaryPrivacy(options)
+  })
+
+for (const change of ['intact link','replaced proof','owner edit','substituted linked pair'])
+  test('binary create after seal authenticates cleanup with '+change,async t=>{
+    const f=createCrashFixture(t)
+    const {root,options,open,path,req,expected,status,proof}=f
+    interruptCreate(f,false)
+    const sibling=proof()
+    assert.equal(binaryEvidence(path).nlink,2n)
+    assert.deepEqual(binaryEvidence(path),binaryEvidence(sibling))
+    if (change==='replaced proof') {
+      fs.unlinkSync(sibling)
+      writeFileSync(sibling,binaryCandidate,{flag:'wx',mode:0o600})
+    }
+    if (change==='owner edit') writeFileSync(path,'owner edit')
+    if (change==='substituted linked pair') substituteLinkedPair(root,path,sibling)
+    const target=binaryEvidence(path), retained=binaryEvidence(sibling)
+    const app=open()
+    assert.deepEqual(await run(app,req),expected)
+    assert.deepEqual(await run(app,req),expected)
+    assert.equal((await status(app)).state,'COMPLETED')
+    if (change==='intact link') {
+      assert.deepEqual(stageFolders(root),[])
+      assert.deepEqual(binaryEvidence(path),{...target,nlink:1n})
+    } else {
+      assert.deepEqual(binaryEvidence(path),target)
+      assert.deepEqual(binaryEvidence(sibling),retained)
+    }
+    await app.close()
+    checkBinaryPrivacy(options)
+  })

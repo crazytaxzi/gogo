@@ -56,10 +56,12 @@ function checkPath(name,allowMissing) {
     fail('INVALID_INPUT')
   let current=parse(name).root
   for (const part of name.slice(current.length).split(sep).filter(Boolean)) {
-    if (part.startsWith('.twin-')) fail('UNSAFE_PATH')
+    if (part.startsWith('.twin-') || (process.platform==='win32' && /^\.twin-/i.test(part))) fail('UNSAFE_PATH')
     current=join(current,part)
     if (allowMissing && current===name) continue
     if (fs.lstatSync(current).isSymbolicLink()) fail('UNSAFE_PATH')
+    if (process.platform==='win32' && part.includes('~') &&
+        /^\.twin-/i.test(parse(fs.realpathSync.native(current)).base)) fail('UNSAFE_PATH')
   }
 }
 
@@ -68,10 +70,13 @@ function tool(id,title,description,properties,required,action,readOnly=true) {
   return {id,title,description,handler:id,inputSchema,readOnly,async invoke(args,context) {
     let perform
     try {
-      validate(args,inputSchema,id==='file.discard' || id==='file.recover')
+      const creating=id==='file.create_binary'
+      if (creating && typeof args?.path==='string') checkCreateName(args.path)
+      validate(args,inputSchema,creating || id==='file.discard' || id==='file.recover')
       if (readOnly) return action(args,context)
       // Write handlers prepare synchronously and return the first mutating step.
-      perform=['file.stage','file.stage_binary','file.recover'].includes(id)?action(args,context?.nonce):action(args)
+      if (creating) perform=action(args,context)
+      else perform=['file.stage','file.stage_binary','file.recover'].includes(id)?action(args,context?.nonce):action(args)
       return perform()
     } catch (err) {
       const code=/^[A-Z][A-Z0-9_]*$/.test(err?.code) ? err.code : 'IO_ERROR'
@@ -731,6 +736,92 @@ function binaryCandidate({contentBase64,sha256}) {
   return candidate
 }
 
+// Reject device and alias syntax before even consulting the protected-file list.
+export function checkCreateName(name) {
+  if (!isAbsolute(name) || name.includes('\0') || normalize(name)!==name || /^[/\\]{2}/.test(name) ||
+      name.endsWith(sep)) fail('INVALID_INPUT')
+  if (process.platform!=='win32') return
+  if (!/^[a-z]:\\/i.test(name) || name.slice(2).includes(':')) fail('INVALID_INPUT')
+  for (const part of name.slice(3).split(sep)) {
+    if (/[<>"|?*\x00-\x1f]|[. ]$|~[0-9]+(?:\.|$)/.test(part) ||
+        /^(?:con|prn|aux|nul|conin\$|conout\$|clock\$|com[0-9¹²³]|lpt[0-9¹²³]) *(?:\.|$)/i.test(part))
+      fail('UNSAFE_PATH')
+  }
+}
+
+function createParent(path) {
+  checkCreateName(path)
+  checkPath(path,true)
+  const parent=dirname(path), stat=fs.lstatSync(parent,{bigint:true})
+  if (!stat.isDirectory()) fail('ENOTDIR')
+  if (!stat.ino || relative(parent,fs.realpathSync.native(parent))!=='') fail('UNSAFE_PATH')
+  return stat.dev+':'+stat.ino
+}
+
+// Keep the nonce secret. A replacement pair with identical bytes and its own
+// two hardlinks cannot supply the proof name for the original file identity.
+function creationProof({path,sha256},nonce,parent,stat) {
+  if (typeof nonce!=='string' || !/^[a-f0-9]{32}$/.test(nonce)) fail('INVALID_INPUT')
+  const identity=stat?[stat.dev,stat.ino,stat.birthtimeNs].join(':'):null
+  const tag=digest(JSON.stringify([nonce,parent,path,sha256,identity]))
+  return join(dirname(path),(stat?'.twin-create-':'.twin-pending-')+tag)
+}
+
+function checkCreation(fd,args,parent,...names) {
+  const {path,sha256}=args
+  const stat=fs.fstatSync(fd,{bigint:true})
+  if (!stat.isFile() || !stat.ino || stat.size>BigInt(maxEdit) || stat.nlink!==BigInt(names.length) ||
+      (process.getuid && (stat.uid!==BigInt(process.getuid()) || (stat.mode&0o7077n)))) fail('OPERATION_UNKNOWN')
+  const data=bytes(fd,0,Number(stat.size))
+  if (data.length!==Number(stat.size) || digest(data)!==sha256 || createParent(path)!==parent)
+    fail('OPERATION_UNKNOWN')
+  for (const name of names) {
+    const named=fs.lstatSync(name,{bigint:true})
+    if (!named.isFile() || named.dev!==stat.dev || named.ino!==stat.ino || named.nlink!==stat.nlink ||
+        named.size!==stat.size || named.ctimeNs!==stat.ctimeNs || named.mtimeNs!==stat.mtimeNs)
+      fail('OPERATION_UNKNOWN')
+  }
+  return {created:true,sha256,bytes:data.length}
+}
+
+function createBinary(args,{nonce,precondition}={}) {
+  const {path}=args, parent=createParent(path)
+  const existing=fs.lstatSync(path,{throwIfNoEntry:false})
+  if (existing) fail(existing.isSymbolicLink()?'UNSAFE_PATH':'EEXIST')
+  if (precondition!==undefined && precondition?.parent!==parent) fail('UNSAFE_PATH')
+  const data=binaryCandidate(args), pending=creationProof(args,nonce,parent)
+  return ()=>{
+    // Keep the original descriptor open across publication. An ambiguous failure
+    // preserves evidence, never removes a competing destination or repeats a link.
+    const fd=fs.openSync(pending,'wx+',0o600)
+    try {
+      fs.writeFileSync(fd,data)
+      fs.fsyncSync(fd)
+      checkCreation(fd,args,parent,pending)
+      // Promote only with exclusive links. A rename could replace another file.
+      const proof=creationProof(args,nonce,parent,fs.fstatSync(fd,{bigint:true}))
+      fs.linkSync(pending,proof)
+      checkCreation(fd,args,parent,pending,proof)
+      fs.unlinkSync(pending)
+      checkCreation(fd,args,parent,proof)
+      fs.linkSync(proof,path)
+      return checkCreation(fd,args,parent,proof,path)
+    } finally { fs.closeSync(fd) }
+  }
+}
+
+function verifyCreation({request:{args},nonce,precondition}) {
+  const parent=createParent(args.path)
+  if (precondition?.parent!==parent) fail('OPERATION_UNKNOWN')
+  binaryCandidate(args)
+  const proof=creationProof(args,nonce,parent,fs.lstatSync(args.path,{bigint:true}))
+  const result=file(proof,fd=>{
+    if (creationProof(args,nonce,parent,fs.fstatSync(fd,{bigint:true}))!==proof) fail('OPERATION_UNKNOWN')
+    return checkCreation(fd,args,parent,proof,args.path)
+  })
+  return {proof,result}
+}
+
 function stageBinary(args,nonce=random()) {
   const candidate=binaryCandidate(args)
   return prepareStage(args,nonce,candidate,args.sha256)
@@ -930,6 +1021,12 @@ function discard(args) {
 // Capture only evidence needed to distinguish the intended transition from a
 // preexisting final state. No action is retried by these observers.
 export function filePrecondition(id,args) {
+  if (id==='file.create_binary') {
+    try {
+      const parent=createParent(args.path)
+      return fs.lstatSync(args.path,{throwIfNoEntry:false})?null:{parent}
+    } catch { return null }
+  }
   if (!['file.apply','file.rollback','file.recover','file.discard'].includes(id)) return null
   try {
     checkPath(args.path,id==='file.recover' || id==='file.discard')
@@ -942,7 +1039,9 @@ export function filePrecondition(id,args) {
   } catch { return null }
 }
 
-export function filePostcondition({handler:id,request:{args},nonce,precondition}) {
+export function filePostcondition(intent) {
+  const {handler:id,request:{args},nonce,precondition}=intent
+  if (id==='file.create_binary') return verifyCreation(intent).result
   checkPath(args.path,id==='file.recover' || id==='file.discard')
   if (id==='file.stage' || id==='file.stage_binary') {
     const {path,content,expectedSha256}=args
@@ -978,8 +1077,12 @@ export function filePostcondition({handler:id,request:{args},nonce,precondition}
 
 // The outcome is already durable. A changed target or stage requires manual review.
 export function releaseRecoveryProof(intent) {
-  if (intent?.handler!=='file.recover') return
   try {
+    if (intent?.handler==='file.create_binary') {
+      fs.unlinkSync(verifyCreation(intent).proof)
+      return
+    }
+    if (intent?.handler!=='file.recover') return
     const {args}=intent.request
     checkPath(args.path,false)
     const stage=verifiedStage(args), proof=recoveryProof(stage.folder,intent.nonce)
@@ -1395,6 +1498,9 @@ export const tools=[
   tool('directory.list','List directory','List up to 100 immediate entries.',{path,limit},['path'],walk),
   tool('file.search','Search filenames','Find names containing query recursively, scanning up to 4096 entries.',
     {path,query:string(256),limit},['path','query'],walk),
+  tool('file.create_binary','Create binary file','Create an absent file in a stable, private directory. Use canonical padded base64 up to 1 MiB decoded. Verify SHA-256. Never replace.',
+    {path,contentBase64:string(4*Math.ceil(maxEdit/3),0),sha256:expectedSha256},
+    ['path','contentBase64','sha256'],createBinary,false),
   tool('file.stage_binary','Stage binary replacement','Stage a replacement for an existing file using canonical padded base64. Limit both files to 1 MiB each. Verify both hashes and return metadata only.',
     {path,contentBase64:string(4*Math.ceil(maxEdit/3),0),expectedSha256,sha256:expectedSha256},
     ['path','contentBase64','expectedSha256','sha256'],stageBinary,false),

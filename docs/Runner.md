@@ -4,16 +4,26 @@ Use a disposable private checkout on GamePC to prove the verifier before request
 
 ## Offline proof
 
-1. Use a clean, disposable Windows x64 checkout with PowerShell 7, Windows PowerShell for the Windows peer tests, Git, Node 24.24 or later in the Node 24 line (or Node 26.13.0), and the .NET 10 SDK and runtime. Use the full SHA of the reviewed commit that contains the verifier. Ensure the checkout has the service project, the cleared `desktop/NuGet.Config`, and the replay verifier.
+1. Use a clean, disposable Windows x64 checkout with PowerShell 7, Windows PowerShell for the Windows peer tests, Git, Node 24.24 or later in the Node 24 line (or Node 26.13.0), and the .NET 10 SDK and runtime. Use the full SHA of the reviewed commit that contains the verifier. Ensure the checkout has the service project, the cleared `desktop/NuGet.Config`, and the tracked replay and transfer verifiers.
 2. Run from the checkout root. Substitute the reviewed SHA for the placeholder.
 
    ```powershell
    pwsh -NoProfile -File ./scripts/Verify-Runner.ps1 -ExpectedCommit '<reviewed 40-character commit SHA>'
    ```
 
-3. Check the exit code and the JSON status lines. A passing test gate requires a zero exit code, at least one pass, zero failures, and zero cancellations. It reports skips and test file names. The private workspace tests run when present. Packaged inventory runs when its tracked verifier is present. Packaged stdio replay and the final clean tracked-tree check are required.
+3. Check the exit code and the JSON status lines. A passing test gate requires a zero exit code, at least one pass, zero failures, and zero cancellations. It reports skips and test file names. The private workspace tests run when present. Packaged inventory runs when its tracked verifier is present. Packaged stdio replay, `packaged-transfer` and the final clean tracked-tree check are required.
 
-The verifier captures child output privately and reports only stage status and the test summary. It checks Node SQLite with FTS, builds a framework-dependent service package with local SDK inputs and no NuGet feeds, and runs the inventory and stdio replay checks against that package. Subprocesses inherit a limited local-tool environment. Tests receive `A04_TEST_ROOT` inside the checkout and run with up to four concurrent test files. The verifier removes its own `refuse/a04-*` directory, including the disposable package and the copied verifiers' scratch. The inventory checks perform the expected local, read-only Windows queries using the current account. The workflow does no installation, elevation, activation, deployment, or runner configuration.
+The verifier captures child output privately and reports only stage status and the test summary. It checks Node SQLite with FTS, builds a framework-dependent service package with local SDK inputs and no NuGet feeds, and runs the inventory, stdio replay and transfer checks against that package. Subprocesses inherit a limited local-tool environment. Tests receive `A04_TEST_ROOT` inside the checkout and run with up to four concurrent test files. The verifier removes its own `refuse/a04-*` directory, including the disposable package and the copied verifiers' scratch. The inventory checks perform the expected local, read-only Windows queries using the current account. The workflow does no installation, elevation, activation, deployment, or runner configuration.
+
+### Packaged transfer
+
+The runner invokes the tracked `scripts/Verify-Transfer.mjs` after packaged replay. It requires both a zero exit code and the marker `{"stage":"packaged-transfer","status":"PASS"}`. To check an existing package from the checkout root on Windows, pass the absolute path to its executable.
+
+```powershell
+node ./scripts/Verify-Transfer.mjs 'C:\path\to\package\Sentionce.Service.exe'
+```
+
+The verifier checks that the service executable and its adjacent `runtime/node.exe` are Windows PE images. It starts the adjacent `src/main.mjs` with the packaged Node runtime over stdio. It exercises both MCP profiles with distinct machine IDs, isolated state directories, disposable binary files and an existing destination. It checks the resumed source read and reconstructed digest, lost stage and apply replies across worker restarts, rollback, discard and late retries. A standalone run uses a private `refuse/transfer-*` directory relative to the checkout and removes it afterward. The result covers packaged stdio replacement with isolated workers. Installed-service and physical-peer transfers require separate verification.
 
 ## Running the public workflow
 
