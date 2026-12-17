@@ -84,8 +84,7 @@ function matchesLocal(row,query) {
   return terms?.every(term=>words.some(word=>word.startsWith(term)))
 }
 
-function readiness(tool) {
-  const reason=tool.unavailable?.()
+function readiness(reason) {
   return reason ? {available:false,reason} : {}
 }
 
@@ -300,10 +299,12 @@ export function createApp(options) {
     (options.peerMachine===undefined || validPeer(machine,options.peerMachine)) &&
     typeof stateDir==='string' && isAbsolute(stateDir) && !stateDir.includes('\0'),'INVALID_CONFIG')
   const stores = []
+  const webRequests=new AbortController()
   let peer,candidate,lastLinkStatus,jobs,shutdown
   let pendingJobControls=0, jobControlTail=Promise.resolve()
   function close() {
     if (shutdown) return shutdown
+    webRequests.abort()
     candidate?.close()
     peer?.close()
     function finish() {
@@ -343,6 +344,11 @@ export function createApp(options) {
     const {serverTitle,searchLimit,compact:preferredCompact} = settings.current().values
     const compact = options.compact ?? preferredCompact
     const optionsPeer=options.peerMachine
+    // Native definitions and aliases share a handler, never another app's endpoint.
+    const webContext={getWebEndpoint:()=>settings.config.current().values.endpoint,signal:webRequests.signal}
+    function unavailableReason(tool) {
+      return tool.id==='web.status'?tool.unavailable?.(webContext):tool.unavailable?.()
+    }
     function getPeerId() {
       const status=peer?.status()
       return status?.connected ? status.machine : ''
@@ -485,7 +491,8 @@ export function createApp(options) {
       check(tool.readOnly,'READ_ONLY_REQUIRED')
       checkToolArgs(tool,args)
       if (tool.id==='job.status') return {...jobs.status(args.jobId,localOwner),controls:jobControls()}
-      const result=await tool.invoke(args,internal.has(tool.id)?catalog:{protectedPath,fitsResponse})
+      const context=tool.id==='web.status'?webContext:{protectedPath,fitsResponse}
+      const result=await tool.invoke(args,internal.has(tool.id)?catalog:context)
       return tool.id==='system.info'?{...result,machine}:result
     }
     const protectedIds=new Set(internal.keys())
@@ -572,7 +579,7 @@ export function createApp(options) {
         validate(params,shape({query:{...string,maxLength:1024,pattern:'\\S'},limit,offset:offsetLimit},['query']))
         const {query,limit:windowSize=searchLimit,offset=0} = params
         check(offset<=windowSize)
-        const unavailable=tools.filter(tool=>tool.unavailable?.()).map(tool=>tool.id)
+        const unavailable=tools.filter(unavailableReason).map(tool=>tool.id)
         const rows = offset===windowSize ? [] : catalog.search(query,windowSize,unavailable)
         if (offset<windowSize && rows.length<windowSize)
           rows.push(...localRows(catalog).filter(row=>matchesLocal(row,query)).slice(0,windowSize-rows.length))
@@ -614,7 +621,7 @@ export function createApp(options) {
         if (importing) return catalog.applyEditorManifest(input.manifest,input.expectedRevision,protectedIds)
         return tool.invoke(input,internal.has(id)?catalog:context)
       }
-      if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],...readiness(tool),
+      if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],...readiness(unavailableReason(tool)),
         ...(jobControl && {controls:jobControls()}),
         ...(tool.id==='catalog.edit' && {description:row.description+' Also apply reviewed manifest enablement.'}),
         inputSchema:structuredClone(tool.id==='catalog.edit'?

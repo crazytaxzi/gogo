@@ -1,4 +1,6 @@
 import test from 'node:test'
+import dns from 'node:dns'
+import https from 'node:https'
 import assert from 'node:assert/strict'
 import fs, { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, linkSync, chmodSync, statSync, renameSync, copyFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
@@ -130,6 +132,73 @@ for (const compact of [false,true]) test('handler readiness precedes ranked sear
     delete tool.unavailable
     peer.close()
     catalog.close()
+  }
+})
+
+for (const compact of [false,true]) test('web.status and aliases use live local settings, compact='+compact,async t=>{
+  const offline=()=>{ throw new Error('discovery must stay offline') }
+  const lookup=t.mock.method(dns,'lookup',offline)
+  const request=t.mock.method(https,'request',offline)
+  const first={machine:'Atlas-7',stateDir:fixture(t).stateDir,compact,startJobs:false}
+  const app=createApp(first), editor=createApp(first)
+  const other=createApp({...first,machine:'Borealis_2',stateDir:fixture(t).stateDir})
+  const handler='web.status', alias='fixture.endpoint'
+  const call=(instance,mode,id,fields={})=>instance.dispatch(compact?'capabilities.define':'capabilities.'+mode,
+    {ref:'host.'+id,...compact && {mode},...fields})
+  function endpoint(instance,endpoint) {
+    const {revision,values}=instance.settings.config.current()
+    instance.settings.config.save({revision,values:{...values,endpoint},reviewRecovery:false})
+  }
+  async function verify(instance,id,ready) {
+    const row=await call(instance,'describe',id)
+    assert.equal(row.handler,handler)
+    assert.equal(row.readOnly,true)
+    assert.equal(row.available,ready?undefined:false)
+    assert.equal(row.reason,ready?undefined:'WEB_NOT_CONFIGURED')
+    const search=await instance.dispatch('capabilities.search',{query:id,limit:50})
+    assert.equal(search.matches.some(match=>match.ref===row.ref),ready)
+    assert.doesNotMatch(JSON.stringify([row,search]),/example\.org|fixture-token/)
+    return row.revision
+  }
+  try {
+    await call(app,'run','catalog.create',{target:first.machine,operationId:'alias',
+      args:{id:alias,handler,title:'Fixture endpoint',description:'Read local status'}})
+    const revision=await verify(app,alias,false)
+    await verify(app,handler,false)
+    await assert.rejects(call(app,'read',alias),{code:'WEB_NOT_CONFIGURED'})
+    endpoint(editor,'https://www.example.org:8443/fixture-token')
+    await verify(app,alias,false)
+    const local='https://www.example.org/fixture-token', second='https://www.example.org/second'
+    endpoint(editor,local)
+    assert.equal(await verify(app,alias,true),revision)
+    await verify(app,handler,true)
+    await verify(other,handler,false)
+    endpoint(other,second)
+    await verify(other,handler,true)
+
+    // Observe only the context. Never launch the network provider in this test.
+    const contexts=[]
+    const response={statusCode:204,tls:'TLSv1.3',elapsedMs:1}
+    t.mock.method(tools.find(tool=>tool.id===handler),'invoke',async(args,context)=>{
+      assert.deepEqual(args,{})
+      contexts.push({endpoint:context.getWebEndpoint(),signal:context.signal})
+      return response
+    })
+    assert.deepEqual(await call(app,'read',alias),response)
+    assert.deepEqual(await call(other,'read',handler),response)
+    assert.deepEqual(await app.toolbox.test({id:alias,expectedRevision:revision}),{result:response})
+    assert.deepEqual(contexts.map(row=>row.endpoint),[local,second,local])
+    endpoint(editor,'')
+    assert.equal(await verify(app,alias,false),revision)
+    await verify(app,handler,false)
+    await verify(other,handler,true)
+    await app.close()
+    assert.equal(contexts[0].signal.aborted,true)
+    assert.equal(contexts[1].signal.aborted,false)
+    assert.equal(lookup.mock.callCount(),0)
+    assert.equal(request.mock.callCount(),0)
+  } finally {
+    await Promise.all([app.close(),editor.close(),other.close()])
   }
 })
 

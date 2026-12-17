@@ -1,5 +1,8 @@
 import fs from 'node:fs'
 import http from 'node:http'
+import https from 'node:https'
+import dns from 'node:dns'
+import { BlockList, isIPv4 } from 'node:net'
 import os from 'node:os'
 import childProcess from 'node:child_process'
 import { dirname, join, normalize, parse, relative, sep, isAbsolute } from 'node:path'
@@ -1463,7 +1466,124 @@ async function listDocker({offset=0,limit=25},{fitsResponse}={}) {
   return boundedInventoryPage(items,offset,offset+items.length<rows.length,fitsResponse)
 }
 
+// The callback is supplied by the installation, never by tool arguments.
+// Discovery checks the same canonical URL as execution, without network access.
+function webEndpoint({getWebEndpoint}={}) {
+  try {
+    const value=getWebEndpoint?.()
+    if (typeof value!=='string' || value.length>512 ||
+        !/^https:\/\/[a-z0-9.-]+\/(?:[a-zA-Z0-9._~-]+\/)*[a-zA-Z0-9._~-]*$/.test(value)) return
+    const url=URL.parse(value)
+    if (!url || url.href!==value || url.hostname.length>253 ||
+        !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])$/.test(url.hostname) ||
+        /\.(?:localhost|local|localdomain|home|lan|internal|intranet|corp|arpa|onion|invalid|test|example|alt)$/.test(url.hostname))
+      return
+    return url
+  } catch { return undefined }
+}
+
+// Exclude private, shared, loopback, link-local, infrastructure, documentation,
+// benchmarking, multicast and reserved IPv4 ranges, including special anycasts.
+const webBlocked=new BlockList()
+for (const [network,bits] of [
+  ['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['168.63.129.16',32],
+  ['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.31.196.0',24],
+  ['192.52.193.0',24],['192.88.99.0',24],['192.168.0.0',16],['192.175.48.0',24],
+  ['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',3]
+]) webBlocked.addSubnet(network,bits)
+
+let webActive=0
+function webStatus(args,context) {
+  const url=webEndpoint(context)
+  if (!url) fail('WEB_NOT_CONFIGURED')
+  const {signal}=context
+  if (signal?.aborted) fail('WEB_REQUEST_FAILED')
+  if (webActive>=2) fail('WEB_BUSY')
+  const started=performance.now()
+  const {hostname,pathname}=url
+  return new Promise((resolve,reject)=>{
+    let request, finished=false, resolving=true
+    const timeout=()=>finish('WEB_TIMEOUT')
+    const abort=()=>finish('WEB_REQUEST_FAILED')
+    const timer=setTimeout(timeout,5000)
+    signal?.addEventListener('abort',abort,{once:true})
+    webActive++
+    function stop(stream) {
+      try { stream?.destroy() } catch { /* Never expose transport diagnostics. */ }
+    }
+    function finish(code,result) {
+      if (finished) return
+      finished=true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort',abort)
+      // getaddrinfo cannot be cancelled. Keep its slot until the callback drains.
+      if (!resolving) webActive--
+      stop(request)
+      if (code) reject(Object.assign(new Error(code),{code}))
+      else resolve(result)
+    }
+    function failure(error) {
+      if (error?.code==='ETIMEDOUT') timeout()
+      else if (typeof error?.code==='string' && error.code.startsWith('HPE_')) finish('WEB_INVALID_RESPONSE')
+      else abort()
+    }
+    function response(incoming) {
+      try {
+        incoming.on('error',failure)
+        const elapsedMs=Math.floor(performance.now()-started)
+        if (elapsedMs>=5000) return timeout()
+        if (incoming.socket?.authorized!==true) return abort()
+        const tls=incoming.socket.getProtocol?.(), statusCode=incoming.statusCode
+        if (!['TLSv1.2','TLSv1.3'].includes(tls) || !Number.isInteger(statusCode) ||
+            statusCode<200 || statusCode>599) return finish('WEB_INVALID_RESPONSE')
+        finish(null,{statusCode,tls,elapsedMs})
+      } catch { finish('WEB_INVALID_RESPONSE') }
+      finally { stop(incoming) }
+    }
+    function resolved(error,answers) {
+      if (!resolving) return
+      resolving=false
+      if (finished) { webActive--; return }
+      if (performance.now()-started>=5000 || error?.code==='ETIMEDOUT') return timeout()
+      if (error || !Array.isArray(answers) || !answers.length) return finish('WEB_ADDRESS_UNAVAILABLE')
+      let address
+      for (const row of answers) {
+        const ip=row?.address
+        if (row?.family!==4 || typeof ip!=='string' || !isIPv4(ip) || webBlocked.check(ip))
+          return finish('WEB_ADDRESS_UNAVAILABLE')
+        address??=ip
+      }
+      if (webEndpoint(context)?.href!==url.href) return finish('WEB_NOT_CONFIGURED')
+      if (finished || performance.now()-started>=5000) return timeout()
+      // Preserve the saved DNS name for SNI, Host and certificate verification.
+      function lookup(name,options,callback) {
+        if (name!==hostname) return callback(new Error('WEB_REQUEST_FAILED'))
+        if (options.all) return callback(null,[{address,family:4}])
+        callback(null,address,4)
+      }
+      try {
+        request=https.request({hostname,servername:hostname,port:443,path:pathname,method:'HEAD',
+          family:4,autoSelectFamily:false,lookup,agent:false,minVersion:'TLSv1.2',
+          rejectUnauthorized:true,maxHeaderSize:8192},response)
+        request.on('error',failure)
+        request.once('close',abort)
+        request.once('timeout',timeout)
+        request.once('upgrade',(_,socket)=>{
+          finish('WEB_INVALID_RESPONSE')
+          stop(socket)
+        })
+        if (finished) stop(request)
+        else request.end()
+      } catch (error) { failure(error) }
+    }
+    try { dns.lookup(hostname,{family:4,all:true},resolved) }
+    catch (error) { resolved(error) }
+  })
+}
+
 export const tools=[
+  {...tool('web.status','Saved endpoint response','Check the saved endpoint with one anonymous HTTPS HEAD request. Report transport response only, without authentication or redirects.',{},[],webStatus),
+    unavailable:context=>webEndpoint(context)?undefined:'WEB_NOT_CONFIGURED'},
   {...tool('docker.list','List Docker containers','List local Docker container names, IDs and states, including stopped containers. Continue with nextOffset until null.',{offset:{...integer(1000000,0),default:0},limit:{...limit,default:25}},[],listDocker),
     unavailable:()=>dockerSocket()?undefined:'DOCKER_UNAVAILABLE'},
   tool('media.wav','Inspect WAV header','Read PCM channels, sample rate, bit depth and data size without reading samples. Metadata is limited to 256 KiB.',{path},['path'],inspectWav),

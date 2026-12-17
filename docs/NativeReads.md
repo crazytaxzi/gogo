@@ -4,7 +4,7 @@ Use the local MCP worker with files and directories the running account can read
 
 ## Existing tool names
 
-Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `drive.inspect`, `git.head`, `git.status`, `log.read`, `file.find`, `media.inspect`, `network.list`, `docker.list`, `media.jpeg`, `media.wav`, `event.system` or `event.application` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
+Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `drive.inspect`, `git.head`, `git.status`, `log.read`, `file.find`, `media.inspect`, `network.list`, `docker.list`, `media.jpeg`, `media.wav`, `event.system`, `event.application` or `web.status` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
 
 ## Check space before writing
 
@@ -149,6 +149,33 @@ A first page containing a loopback address can look like this when more addresse
 ```
 
 Rows are sorted in ordinal order by name, address and family, then by `internal`. Optional integer arguments are `offset` (0–1,000,000, default 0) and `limit` (1–100, default 25). Pass `nextOffset` as the next `offset` until it is `null`. A response budget can shorten a page. For `RESULT_TOO_LARGE`, raise `maxResponseBytes` within the [response limits](INTERFACES.md#response-budgets-and-continuation). Each page uses a fresh local snapshot, so interface changes can cause repeats or omissions. Restart at `offset: 0` if the snapshot changes during paging.
+
+## Check the saved HTTPS endpoint
+
+Set the approved `endpoint` through the current installation's owner setup or console. The field is part of `MCP-Startup.json`. `host.web.status` uses that saved value on each read and takes an empty `args` object. The endpoint must be a canonical HTTPS URL of at most 512 characters, with an ASCII DNS name of at most 253 characters and the default port, 443. Direct IP addresses and private or special-use names are refused. URL user information, query strings and fragments are outside the accepted format.
+
+Search shows the handler and its aliases only when the current installation has an eligible saved endpoint. Describe the reference to see `available: false` and `reason: "WEB_NOT_CONFIGURED"` otherwise. These checks read local settings without contacting the endpoint. Settings changes take effect for this handler without a restart.
+
+In a standard session, read the saved endpoint with the following request. In a compact session, use `capabilities.define` with `mode: "read"` and the same `ref` and `args`.
+
+```jsonl
+{"jsonrpc":"2.0","id":32,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.web.status","args":{}}}}
+```
+
+The read sends one direct, anonymous HTTPS `HEAD` request. It requires eligible public IPv4 DNS answers and pins one validated address for the connection. If any answer is ineligible, the read fails before connecting. It applies standard certificate and hostname verification and requires TLS 1.2 or later. Redirect responses are returned without following them. HTTP statuses such as 401, 403 and 405 are also returned as responses.
+
+The result contains the HTTP `statusCode` (200–599), negotiated `tls` (`TLSv1.2` or `TLSv1.3`) and `elapsedMs` (nonnegative integer milliseconds from DNS lookup through response headers). It contains no endpoint details, headers or body. Interpret the result as transport evidence. Authentication, destination identity and service health require separate checks.
+
+Each check has a five-second deadline including DNS lookup, and the response header limit is 8 KiB. The worker allows two checks at a time. A timed-out DNS lookup can retain its slot until the system resolver finishes. The worker stops after reading the response headers.
+
+| Error | Check |
+| --- | --- |
+| `WEB_NOT_CONFIGURED` | Review the saved endpoint format and settings on this installation. |
+| `WEB_ADDRESS_UNAVAILABLE` | Check that DNS resolves the approved name to eligible public IPv4 addresses. |
+| `WEB_BUSY` | Wait for the outstanding checks to finish. |
+| `WEB_TIMEOUT` | Check DNS and HTTPS connectivity before retrying. |
+| `WEB_REQUEST_FAILED` | Check connection and TLS trust settings for the approved endpoint. |
+| `WEB_INVALID_RESPONSE` | Check whether the endpoint can return a valid HTTPS response within the header limit. |
 
 ## List local Docker containers
 

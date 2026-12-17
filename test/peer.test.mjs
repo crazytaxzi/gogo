@@ -315,8 +315,9 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   const nativeReads=['network.list','media.jpeg','media.wav',...gitAndDocker]
   const binaryStage='file.stage_binary'
   const binaryCreate='file.create_binary'
+  const webStatus='web.status'
   const laterHandlers=['git.head','log.read','drive.inspect','file.find','media.inspect',...inventory,...nativeReads,
-    binaryStage,binaryCreate]
+    binaryStage,binaryCreate,webStatus]
   const releasedRevisions={
     'catalog.create':'fab16c063bc4c35a7ef11d4e11ac905ebfc3a204ab270832a114c9d452d57236',
     'catalog.edit':'4c64f510b1472c003cd2fcd91c0a103b76dca05f9b823b5ea1a628b77836b276'
@@ -352,14 +353,19 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   try {
     // Check the upgrade itself before a fresh peer can supply missing seeds.
     const seeded=await list(upgraded)
-    for (const id of [...inventory,...nativeReads,binaryStage,binaryCreate]) {
+    for (const id of [...inventory,...nativeReads,binaryStage,binaryCreate,webStatus]) {
       const row=seeded.find(row=>row.id===id)
       assert.equal(row?.handler,id)
       assert.equal(row.revision,current.find(row=>row.id===id).revision)
     }
     const pair=connect(upgraded,b)
     await eventually(()=>pair.first.status().synced && pair.second.status().synced)
-    for (const app of [upgraded,b]) {
+    const webAlias=await action(upgraded,game.member.machine,'create',
+      {id:'custom.web_check',title:'Saved endpoint status',description:'Check the saved endpoint',handler:webStatus},
+      'add-web-alias')
+    await eventually(async()=> (await list(b)).some(row=>row.revision===webAlias.revision))
+    const webRefs=['host.'+webStatus,'host.'+webAlias.id]
+    for (const [app,target] of [[upgraded,game.member.machine],[b,stream.member.machine]]) {
       for (const [id,revision] of Object.entries(releasedRevisions)) {
         const tool=await app.dispatch('capabilities.describe',{ref:'host.'+id})
         const schema=tool.inputSchema.oneOf?.[0]??tool.inputSchema
@@ -376,6 +382,18 @@ test('published catalog seeds and owner collisions converge with a fresh native 
         const tool=await app.dispatch('capabilities.describe',{ref:'host.'+id})
         assert.equal(tool.handler,id)
         assert.equal(tool.readOnly,true)
+      }
+      const {matches}=await app.dispatch('capabilities.search',{query:'web'})
+      assert.ok(matches.every(({ref})=>!webRefs.includes(ref)))
+      for (const ref of webRefs) {
+        const tool=await app.dispatch('capabilities.describe',{ref})
+        assert.equal(tool.handler,webStatus)
+        assert.equal(tool.target,target)
+        assert.equal(tool.readOnly,true)
+        assert.equal(tool.available,false)
+        assert.equal(tool.reason,'WEB_NOT_CONFIGURED')
+        assert.deepEqual(tool.inputSchema,{type:'object',properties:{},required:[],additionalProperties:false})
+        await assert.rejects(read(app,ref),{code:'WEB_NOT_CONFIGURED'})
       }
       const rows=await list(app)
       assert.equal(rows.find(row=>row.id==='git.head').conflict,true)
