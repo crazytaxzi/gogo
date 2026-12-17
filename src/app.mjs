@@ -419,6 +419,42 @@ export function createApp(options) {
       }
       return enrollment
     }
+    let transfers,session
+    const normalizePin=pin=>pin.replaceAll(':','').toLowerCase()
+    function transferLedger(){
+      if(!transfers){
+        const {Transfers}=createRequire(import.meta.url)('./transfer.mjs')
+        transfers=witness.openTransferStore(file=>new Transfers(file,machine,{
+          protectedPath,witness:()=>{witness.assertWritable();return true},
+          // No path-only fallback. Only a verified, handle-bound provider may read a source.
+          assertPresent:()=>check(false,'PROTECTED_STATE')
+        }))
+        stores.push(transfers)
+      }
+      return transfers
+    }
+    function reconcile(){
+      const trusted=trustedEnrollment()
+      const {local,peer:target}=trusted.current()
+      if(!target)return false
+      const store=transferLedger()
+      return trusted.whileCurrent(local.pin,target.pin,()=>
+        witness.reconcileTransfers(store,normalizePin(local.pin),normalizePin(target.pin)))
+    }
+    if(witness.hasTransfers())reconcile()
+    function enroll(local,remote,previous){
+      const trusted=trustedEnrollment()
+      const result=trusted.enroll(local,remote,previous,(localPin,peerPin)=>{
+        const store=transferLedger()
+        const next={localPin:normalizePin(localPin),peerPin:normalizePin(peerPin)}
+        witness.prepareReplacement(store,next.localPin,next.peerPin)
+        store.holdStaleEnrollment(next)
+      })
+      candidate?.close()
+      peer?.close()
+      if(witness.hasTransfers())check(reconcile(),'RECONCILIATION_REQUIRED')
+      return result
+    }
     function attachPeer(options) {
       check(stores.length,'CLOSED')
       assertPresent()
@@ -431,12 +467,21 @@ export function createApp(options) {
       const preference=settings.current().values.peerId
       check(!preference || !optionsPeer || preference===optionsPeer,'PEER_MISMATCH')
       candidate?.close()
+      if(witness.hasTransfers())check(reconcile(),'RECONCILIATION_REQUIRED')
       const pending = securePeer({input,output,credential:options.credential,enrollment:trustedEnrollment(),
-        expected:optionsPeer || preference,begin:(stream,target,guard,commit,onClose)=>{
+        expected:optionsPeer || preference,begin:(stream,target,guard,commit,onClose,pins)=>{
         guard()
         check(candidate===pending,'STALE_ENROLLMENT')
+        check(reconcile(),'RECONCILIATION_REQUIRED')
+        const localPin=normalizePin(pins.localPin),peerPin=normalizePin(pins.peerPin)
+        const {peerTransfer}=createRequire(import.meta.url)('./peer-transfer.mjs')
+        const transfer=peerTransfer({machine,peer:target,localPin,peerPin,ledger:transferLedger(),
+          owner:localOwner,wake:()=>active.wake(),
+          guarded:fn=>{guard();return commit(()=>witness.transferAction(localPin,peerPin,fn))},
+          readSource:()=>check(false,'PROTECTED_STATE')})
         const active=startLink({
-          machine,peer:target,input:stream,output:stream,intervalMs,onClose,
+          machine,peer:target,input:stream,output:stream,intervalMs,transfer,
+          onClose:()=>{transfer.close();if(session===transfer)session=undefined;onClose()},
           health:()=>{ guard(); return {machine,state:incidents.current().state} },
           snapshot:()=>{ guard(); return catalog.exportChanges() },
           merge:packet=>commit(()=>{
@@ -446,6 +491,7 @@ export function createApp(options) {
           })
         })
         peer?.close()
+        session=transfer
         peer=pending
         candidate=undefined
         lastLinkStatus=active.status
@@ -589,6 +635,12 @@ export function createApp(options) {
         return boundedList(result,'matches',offset,fitsResponse,
           ({ref,target,revision,readOnly})=>({ref,target,revision,readOnly,detailsOmitted:true}))
       }
+      if(!compact && name==='capabilities.run' && params?.ref==='remote.file.transfer'){
+        const {transferRequest}=createRequire(import.meta.url)('./peer-transfer.mjs')
+        transferRequest(params,machine,getPeerId())
+        check(session,'PEER_UNAVAILABLE')
+        return session.start(params)
+      }
       const mode = modeFor(compact,name,params)
       const {target,id} = resolveTarget(machine,params.ref,getPeerId())
       if (mode==='run') check(target===params.target,'TARGET_MISMATCH')
@@ -674,7 +726,7 @@ export function createApp(options) {
     return {
       dispatch,attachPeer,settings,toolbox,close,fenceWriter:()=>witness.fence(operations),
       register:local=>trustedEnrollment().register(local),
-      enroll:(local,remote,previous)=>trustedEnrollment().enroll(local,remote,previous),
+      enroll,
       handle:createProtocol({machine,compact,dispatch,title:serverTitle,searchLimit,getPeerId,getPeerObservation})
     }
   } catch (error) {

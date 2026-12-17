@@ -54,3 +54,12 @@ The multipart checks create and verify two parts across worker profiles. One che
 4. Confirm the Actions job succeeds and the final runner status is `PASS`. Investigate failures in a private disposable checkout using the reported stage and code.
 
 **Public self-hosted runner exposure.** A self-hosted runner executes repository code with the runner account's access. The restrictions in this workflow apply only to this workflow. Before making GamePC available to the public repository, confirm that other workflows and untrusted refs cannot target the runner, and that the runner's checkout and account expose no private data or credentials to repository jobs. The workflow uses manual dispatch and the guarded push route. GitHub's manual workflow picker and the runner label alone provide no isolation.
+
+
+### Packaged peer transfer
+
+The runner starts two disposable Node workers with the package's runtime and modules. Use `node scripts/Verify-Peer-Transfer.mjs --source` for a source check or supply the absolute path to the package's Sentionce.Service.exe instead of `--source`. The runner requires exit code zero and the exact marker `{"stage":"packaged-peer-transfer","status":"PASS"}`.
+
+Each pair communicates over a local byte stream. Synthetic identities and a private fixture provider isolate the test from operator data. The verifier interrupts delivery after a flushed append, after commit intent, after creating the destination, before returning the result, and before acknowledging the result. Both workers restart. Each case checks the chunk count, receipt digest, file contents, stable destination identity when present, final link count and temporary-file cleanup.
+
+The fixture has no network connection and cannot resolve a requested file path. It does not certify the Windows namespace lease, installed service, mutual TLS transport, or physical failover. The separate enrollment tests exercise mutual TLS.

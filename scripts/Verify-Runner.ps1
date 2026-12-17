@@ -155,7 +155,8 @@ try {
     Confirm-Checkout
     $trackedOutput = Read-Git @('ls-files', '-z', '--', ':(glob)test/*.test.mjs',
         'engineering/workspace/workspace.test.mjs', 'desktop/NuGet.Config', 'service/Service.csproj',
-        'scripts/NativeContracts.mjs', 'scripts/Verify-Inventory.mjs', 'scripts/Verify-Replay.mjs', 'scripts/Verify-Transfer.mjs')
+        'scripts/NativeContracts.mjs', 'scripts/Verify-Inventory.mjs', 'scripts/Verify-Replay.mjs', 'scripts/Verify-Transfer.mjs',
+        'scripts/Verify-Peer-Transfer.mjs')
     $trackedFiles = $trackedOutput.Split([char] 0, [StringSplitOptions]::RemoveEmptyEntries)
     $testFiles = @($trackedFiles | Where-Object { $_ -clike 'test/*.test.mjs' } | Sort-Object)
     Assert-Runner ($testFiles.Count -gt 0) 'NO_TEST_FILES'
@@ -293,6 +294,16 @@ if (process.platform !== 'win32' || process.arch !== 'x64' || count !== 1) proce
     Assert-Runner ($transferResult.ExitCode -eq 0 -and
         $transferResult.Stdout.Trim() -ceq '{"stage":"packaged-transfer","status":"PASS"}') 'TRANSFER_VERIFICATION_FAILED'
     Write-Output '{"stage":"packaged-transfer","status":"PASS"}'
+
+    $stage = 'packaged-peer-transfer'
+    $peerScript = 'scripts/Verify-Peer-Transfer.mjs'
+    Confirm-TrackedFile $peerScript
+    $localPeer = Join-Path $verifierRoot 'Verify-Peer-Transfer.mjs'
+    Copy-Item -LiteralPath $peerScript -Destination $localPeer
+    $peerResult = Invoke-RunnerProcess $node @($localPeer, $serviceExe) 120
+    Assert-Runner ($peerResult.ExitCode -eq 0 -and
+        $peerResult.Stdout.Trim() -ceq '{"stage":"packaged-peer-transfer","status":"PASS"}') 'PEER_TRANSFER_VERIFICATION_FAILED'
+    Write-Output '{"stage":"packaged-peer-transfer","status":"PASS"}'
 
     $stage = 'checkout-after-verification'
     Confirm-Checkout

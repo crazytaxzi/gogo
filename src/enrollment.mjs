@@ -50,7 +50,7 @@ export function openEnrollment(stateDir,machine,assertPresent) {
     } catch (error) { db.exec('ROLLBACK'); throw error }
   }
   // expectedPeer is null on initial pairing, or the reviewed previous pin on replacement.
-  function enroll(localInput,peerInput,expectedPeer) {
+  function enroll(localInput,peerInput,expectedPeer,beforeCommit) {
     const local=member(localInput), peer=member(peerInput)
     requireValue(local.machine===machine && validPeer(machine,peer.machine) && local.key!==peer.key)
     db.exec('BEGIN IMMEDIATE')
@@ -62,6 +62,7 @@ export function openEnrollment(stateDir,machine,assertPresent) {
       if (!prior.local) add.run('local',machine,local.cert,local.pin,local.key)
       if (prior.peer) db.prepare("UPDATE enrolled_members SET active=0 WHERE slot='peer' AND active=1").run()
       add.run('peer',peer.machine,peer.cert,peer.pin,peer.key)
+      if(prior.peer)beforeCommit?.(local.pin,peer.pin)
       db.exec('COMMIT')
     } catch (error) { db.exec('ROLLBACK'); throw error }
     return {local:local.pin,peer:peer.pin}
@@ -157,7 +158,8 @@ export function securePeer({input,output,credential,enrollment,expected,begin}) 
           })
           stream.once('end',()=>application.push(null))
           const commit=action=>enrollment.whileCurrent(local.pin,peer.pin,action)
-          link=begin(application,peer.machine,guard,commit,close)
+          link=begin(application,peer.machine,guard,commit,close,
+            {localPin:local.pin,peerPin:peer.pin})
           stream.resume()
         } catch { close() }
       }

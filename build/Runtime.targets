@@ -16,9 +16,11 @@
     <TwinModule Include="$(TwinSrc)\job-worker.mjs" />
     <TwinModule Include="$(TwinSrc)\jobs.mjs" />
     <TwinModule Include="$(TwinSrc)\link.mjs" />
+    <TwinModule Include="$(TwinSrc)\transfer.mjs" />
     <TwinModule Include="$(TwinSrc)\main.mjs" />
     <TwinModule Include="$(TwinSrc)\operations.mjs" />
     <TwinModule Include="$(TwinSrc)\peer.mjs" />
+    <TwinModule Include="$(TwinSrc)\peer-transfer.mjs" />
     <TwinModule Include="$(TwinSrc)\protocol.mjs" />
     <TwinModule Include="$(TwinSrc)\settings.mjs" />
     <TwinModule Include="$(TwinSrc)\tools.mjs" />

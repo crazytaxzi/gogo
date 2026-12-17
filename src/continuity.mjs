@@ -87,6 +87,7 @@ export function openState(stateDir,machine,initialize,writeWitnessPath) {
   }
   // The scheduler validates its auxiliary lock separately. Keep all its paths protected.
   files.push(...suffixes.map(suffix=>jobSchedulerPath(path('operations'))+suffix))
+  files.push(...suffixes.map(suffix=>path('transfers')+suffix))
   const marker = path('continuity')
   const ids = new Map()
   const fileId = file=>identity(inspect(file))
@@ -200,7 +201,67 @@ export function openState(stateDir,machine,initialize,writeWitnessPath) {
     }
     const providerMac=(digest,result)=>createHmac('sha256',binding.key)
       .update(canonical(['provider receipt v1',digest,result])).digest('hex')
+    // Bind the transfer store to this installation independently of operations.
+    // A durable replacement fence outlives both the link and the enrollment transaction.
+    const transferFile=path('transfers')
+    const hasTransferTable=()=>external?.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transfer_guard'").get()
+    const transferRecord=()=>hasTransferTable() && external.prepare('SELECT * FROM transfer_guard WHERE singleton=1').get()
+    const verifyFile=record=>{
+      const stat=inspect(transferFile)
+      check(record && stat?.isFile() && stat.nlink===1n && stat.size>0n &&
+        identity(stat)===record.file,'RECONCILIATION_REQUIRED')
+    }
+    function openTransferStore(open) {
+      return locked(()=>{
+        external.exec(`CREATE TABLE IF NOT EXISTS transfer_guard(
+          singleton INTEGER PRIMARY KEY CHECK(singleton=1),file TEXT NOT NULL,
+          local_pin TEXT,peer_pin TEXT,pending TEXT,held TEXT NOT NULL) STRICT`)
+        const record=transferRecord()
+        if(record)verifyFile(record)
+        else check(!suffixes.some(s=>inspect(transferFile+s)),'RECONCILIATION_REQUIRED')
+        const store=open(transferFile)
+        try{
+          if(!record)external.prepare('INSERT INTO transfer_guard VALUES(1,?,NULL,NULL,NULL,?)')
+            .run(fileId(transferFile),store.heldDigest())
+          verifyFile(transferRecord())
+          return store
+        }catch(e){store.close();throw e}
+      })
+    }
+    function holdTransfers(store,local,peer){
+      const record=transferRecord()
+      verifyFile(record)
+      check(!record.pending || record.pending===peer,'RECONCILIATION_REQUIRED')
+      const digest=store.heldDigest()
+      check(record.held===digest || record.pending,'RECONCILIATION_REQUIRED')
+      external.prepare('UPDATE transfer_guard SET pending=? WHERE singleton=1').run(peer)
+    }
+    function reconcileTransfers(store,local,peer){
+      const record=transferRecord()
+      verifyFile(record)
+      const intended=record.pending??peer
+      check(record.pending || record.held===store.heldDigest(),'RECONCILIATION_REQUIRED')
+      store.holdStaleEnrollment({localPin:local,peerPin:intended})
+      const held=store.heldDigest()
+      if(intended!==peer){
+        external.prepare('UPDATE transfer_guard SET held=? WHERE singleton=1').run(held)
+        return false
+      }
+      external.prepare('UPDATE transfer_guard SET local_pin=?,peer_pin=?,pending=NULL,held=? WHERE singleton=1')
+        .run(local,peer,held)
+      return true
+    }
     const witness = {
+      hasTransfers:()=>!!transferRecord() || !!inspect(transferFile),
+      openTransferStore,
+      prepareReplacement:(store,local,peer)=>locked(()=>holdTransfers(store,local,peer)),
+      reconcileTransfers:(store,local,peer)=>locked(()=>reconcileTransfers(store,local,peer)),
+      transferAction:(local,peer,fn)=>locked(()=>{
+        const record=transferRecord()
+        verifyFile(record)
+        check(!record.pending && record.local_pin===local && record.peer_pin===peer,'RECONCILIATION_REQUIRED')
+        return fn()
+      }),
       assertWritable:guard,
       sign:providerMac,
       verify:(digest,result,mac)=>typeof mac==='string' && /^[a-f0-9]{64}$/.test(mac) &&

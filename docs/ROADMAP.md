@@ -1,5 +1,7 @@
 # Roadmap
 
+**D04 peer transfer checkpoint.** The LINK/2 session and dedicated ledger recover from interrupted delivery between two disposable workers. A separate TLS test verifies enrollment, peer replacement and held claims. The application refuses file access with `PROTECTED_STATE` until the Windows provider can retain source handles and prove an exclusive destination namespace. Real file transfers between PCs, replacement crash qualification and installed operation remain open. See [the packaged proof](Runner.md#packaged-peer-transfer).
+
 [Overview](../README.md) · [Architecture](ARCHITECTURE.md) · [Verification](TESTING.md)
 
 This repository is an engineering checkpoint. The native and browser consoles share local preferences. The package checks cover the settings payload and Windows engineering entry points. Local incident decisions and queued reports have regression coverage. The enrollment and durable identity checkpoint (B03) passed engineering tests, including packaged replay. The work below includes physical pairing and release qualification on both Windows hosts.

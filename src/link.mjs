@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { Catalog } from './catalog.mjs'
+import { canonicalTransferSpec, isTransferError, validateTransferResult } from './transfer.mjs'
 
 const frameLimit = 256 * 1024
 const batchTarget = 32 * 1024
@@ -40,19 +41,67 @@ function* batches(packet) {
   yield {changes,last:true}
 }
 
-// The caller owns an already authenticated, ordered SSH byte stream. There
-// are just two frame types. Heartbeats advertise an immutable snapshot until
-// all of its batches have been sent. No bulk data or request dispatcher.
+// The caller owns the authenticated stream. LINK/1 remains valid without a transfer adapter.
+const transferFields=new Map([
+  ['offer',['operationId','owner','spec']],
+  ['accept',['offset','prefixSha256']],
+  ['chunk',['offset','length','chunkSha256','data']],
+  ['ack',['offset','prefixSha256']],
+  ['result',['state','offset','size','sha256','code','receiptDigest']],
+  ['cancel',['code','offset']]
+])
+const hex=value=>typeof value==='string' && /^[0-9a-f]{64}$/.test(value)
+const natural=value=>Number.isSafeInteger(value) && value>=0
+function validateTransfer(frame,from,to,adapter) {
+  check(adapter && frame.v===2 && frame.from===from && frame.to===to &&
+    typeof frame.kind==='string' && frame.kind.startsWith('transfer.'))
+  const name=frame.kind.slice(9)
+  const fields=transferFields.get(name)
+  check(fields && exact(frame,['v','from','to','kind','transferId','specDigest',
+    'sourceMachine','destinationMachine',...fields]))
+  const source=frame.sourceMachine===from && frame.destinationMachine===to
+  const reverse=frame.sourceMachine===to && frame.destinationMachine===from
+  check((source || reverse) && hex(frame.transferId) && hex(frame.specDigest))
+  if(name==='offer'||name==='chunk') check(source)
+  if(name==='accept'||name==='ack') check(reverse)
+  if(name==='offer'){
+    check(typeof frame.operationId==='string' && /^[A-Za-z0-9_-]{1,128}$/.test(frame.operationId))
+    check(typeof frame.owner==='string' && frame.owner.isWellFormed() &&
+      frame.owner.length>0 && frame.owner.length<=128 && !/[\x00-\x1f\x7f]/.test(frame.owner))
+    canonicalTransferSpec(frame.spec)
+    check(frame.spec.source.machine===from && frame.spec.destination.machine===to)
+    return name
+  }
+  check(natural(frame.offset))
+  if(name==='ack'||name==='accept')check(hex(frame.prefixSha256))
+  if(name==='cancel')check(isTransferError(frame.code))
+  if(name==='chunk'){
+    check(natural(frame.length) && frame.length>0 && frame.length<=32768 &&
+      hex(frame.chunkSha256) && typeof frame.data==='string' && frame.data.length<=43692)
+    const bytes=Buffer.from(frame.data,'base64')
+    check(bytes.length===frame.length && bytes.toString('base64')===frame.data)
+  }
+  if(name==='result')check(hex(frame.receiptDigest))
+  // The ledger lookup is read-only. Never create a receipt for an unknown ID.
+  const row=adapter.inspect(frame.transferId)
+  check(row && frame.offset<=row.spec.source.size,'TRANSFER_UNKNOWN')
+  if(name==='result')validateTransferResult(frame,row.spec)
+  return name
+}
+
 import { validPeer } from './settings.mjs'
 
 export function startLink(options) {
   check(options && Object.getPrototypeOf(options)===Object.prototype && Reflect.ownKeys(options).every(
-    key=>['machine','peer','input','output','snapshot','merge','health','intervalMs','onClose'].includes(key)),'INVALID_CONFIG')
+    key=>['machine','peer','input','output','snapshot','merge','health','intervalMs','onClose','transfer'].includes(key)),'INVALID_CONFIG')
   const {machine,peer,input,output,snapshot,merge,health,intervalMs=1000,onClose}=options
   check(validPeer(machine,peer),'INVALID_MACHINE')
   check(onClose===undefined || typeof onClose==='function','INVALID_CONFIG')
   check(input?.readable && output?.writable && [snapshot,merge,health].every(fn=>typeof fn==='function') &&
     Number.isSafeInteger(intervalMs) && intervalMs>0 && intervalMs<=2**31-1,'INVALID_CONFIG')
+  const {transfer}=options
+  if(transfer!==undefined)check(transfer &&
+    [...transferFields.keys(),'nextOutboundFrame','inspect'].every(k=>typeof transfer[k]==='function'),'INVALID_CONFIG')
   const envelope={v:1,from:machine,to:peer}
   const buffer=Buffer.alloc(frameLimit)
   const decoder=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true})
@@ -84,17 +133,20 @@ export function startLink(options) {
   }
 
   function write(frame) {
-    const json=JSON.stringify({...envelope,...frame})
-    check(Buffer.byteLength(json)<=frameLimit)
+    const json=JSON.stringify(frame.v===2?frame:{...envelope,...frame})
+    check(Buffer.byteLength(json)+1<=frameLimit)
     writing=true
     output.write(json+'\n',error=>{
       if (closed || error) return // Node emits 'error' after the failed write callback.
       writing=false
-      immediate=setImmediate(pump)
+      wake()
     })
   }
   // At most one outstanding write. Alternate under backpressure so a
   // heartbeat always gets the next slot without starving reconciliation.
+  function wake(){
+    if(!closed && !writing && !immediate)immediate=setImmediate(()=>{immediate=null;pump()})
+  }
   function pump() {
     if (closed || writing) return
     try {
@@ -120,11 +172,26 @@ export function startLink(options) {
           outgoing=null
         }
         write({kind:'catalog',digest:advertised.digest,...batch})
+      } else if (transfer && connected() && advertised && sent===advertised.digest) {
+        const control=transfer.nextOutboundFrame('control')
+        const frame=control??transfer.nextOutboundFrame('data')
+        if(!frame)return
+        const name=validateTransfer(frame,machine,peer,transfer)
+        check((name==='chunk')===(control==null))
+        previousHeart=false
+        write(frame)
       }
     } catch { close() }
   }
 
   function receive(frame) {
+    if(frame?.v===2){
+      check(connected())
+      const name=validateTransfer(frame,peer,machine,transfer)
+      transfer[name](frame)
+      wake()
+      return
+    }
     const common=['v','from','to','kind','digest']
     check(frame?.v===1 && frame.from===peer && frame.to===machine &&
       typeof frame.digest==='string' && /^[0-9a-f]{64}$/.test(frame.digest))
@@ -135,6 +202,10 @@ export function startLink(options) {
       state=frame.state
       seenAt=performance.now()
       lastSeen=new Date().toISOString()
+      if(transfer && advertised && !outgoing && sent!==advertised.digest){
+        outgoing=batches(advertised)
+        wake()
+      }
       return
     }
     check(frame.kind==='catalog' && exact(frame,[...common,'changes','last']) &&
@@ -163,7 +234,7 @@ export function startLink(options) {
       while (!closed && pos<chunk.length) {
         const newline=chunk.indexOf(10,pos)
         const end=newline===-1?chunk.length:newline
-        check(used+end-pos<=frameLimit)
+        check(used+end-pos<frameLimit)
         used+=chunk.copy(buffer,used,pos,end)
         if (newline===-1) break
         const json=decoder.decode(buffer.subarray(0,used))
@@ -185,5 +256,5 @@ export function startLink(options) {
   timer.unref()
   for (const [stream,event,fn] of listeners) stream.on(event,fn)
   pump()
-  return {status,close}
+  return {status,close,wake}
 }
