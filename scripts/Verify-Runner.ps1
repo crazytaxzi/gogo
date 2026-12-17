@@ -243,7 +243,7 @@ if (process.platform !== 'win32' || process.arch !== 'x64' || count !== 1) proce
     Assert-Runner ($inventory.ExitCode -eq 0 -and $inventory.Stdout.Length -le 4096 -and
         [Text.Encoding]::UTF8.GetByteCount($inventory.Stdout) -le 4096 -and
         $inventory.Stdout -cmatch '\A\{[^\r\n]*\}(?:\r?\n)?\z') $inventoryFailure
-    $expectedNativeCount = 32
+    $expectedNativeCount = 33
     $expectedProfiles = @('standard', 'compact')
     $seenProfiles = @()
     $inventoryDocument = $null
@@ -258,10 +258,13 @@ if (process.platform !== 'win32' || process.arch !== 'x64' || count !== 1) proce
         foreach ($inventoryProfile in $profiles.EnumerateArray()) {
             $names = @(foreach ($property in $inventoryProfile.EnumerateObject()) { $property.Name })
             Assert-Runner (@($names -ceq 'profile').Count -eq 1 -and
-                @($names -ceq 'nativeContracts').Count -eq 1) $inventoryFailure
+                @($names -ceq 'nativeContracts').Count -eq 1 -and
+                @($names -ceq 'processStop').Count -eq 1) $inventoryFailure
             $name = $inventoryProfile.GetProperty('profile').GetString()
             Assert-Runner ($expectedProfiles -ccontains $name -and $seenProfiles -cnotcontains $name -and
-                $inventoryProfile.GetProperty('nativeContracts').GetInt32() -eq $expectedNativeCount) $inventoryFailure
+                $inventoryProfile.GetProperty('nativeContracts').GetInt32() -eq $expectedNativeCount -and
+                $inventoryProfile.GetProperty('processStop').ValueKind -eq
+                    [System.Text.Json.JsonValueKind]::True) $inventoryFailure
             $seenProfiles += $name
         }
     } catch {
