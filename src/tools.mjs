@@ -315,18 +315,45 @@ function gitUnavailable() {
 // Never feed the owner's configuration to Git, even through a temporary file.
 function gitSettings(data) {
   if (data.length>65536) fail('GIT_METADATA_TOO_LARGE')
-  let section
+  let section, subsection
   const settings={filemode:process.platform!=='win32',ignorecase:process.platform==='win32',
     autocrlf:process.platform==='win32'}
+  const trackingName=(name,branch=false)=>/^[A-Za-z0-9._/-]{1,128}$/.test(name) &&
+    (branch || !name.includes('/')) && validBranch(name) &&
+    name.split('/').every(part=>!part.startsWith('-') && !part.endsWith('.') && !/\.lock$/i.test(part))
   for (const raw of decode(data).split(/\r?\n/)) {
-    const line=raw.trim().toLowerCase()
+    if (/[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]/.test(raw)) fail('GIT_LAYOUT_UNSUPPORTED')
+    const line=raw.trim()
+    if (line.endsWith('\\')) fail('GIT_LAYOUT_UNSUPPORTED')
     if (!line || /^[#;]/.test(line)) continue
-    if (line==='[core]' || line==='[user]') { section=line; continue }
-    const pair=/^([a-z]+)\s*=\s*(.*)$/.exec(line)
-    if (!pair || !section || line.endsWith('\\') || line.includes('\0')) fail('GIT_LAYOUT_UNSUPPORTED')
-    const [,key,value]=pair
-    if (section==='[user]' && ['name','email'].includes(key)) continue
-    if (section!=='[core]') fail('GIT_LAYOUT_UNSUPPORTED')
+    const header=/^\[(core|user|remote|branch)(?:[ \t]{1,64}"([^"]{1,128})")?\]$/i.exec(line)
+    if (header) {
+      section=header[1].toLowerCase()
+      subsection=header[2]
+      if (section==='remote' || section==='branch') {
+        if (!subsection || !trackingName(subsection,section==='branch')) fail('GIT_LAYOUT_UNSUPPORTED')
+      } else if (subsection) fail('GIT_LAYOUT_UNSUPPORTED')
+      continue
+    }
+    const equals=line.indexOf('=')
+    if (equals<1 || !section) fail('GIT_LAYOUT_UNSUPPORTED')
+    const key=line.slice(0,equals).trimEnd().toLowerCase(), rawValue=line.slice(equals+1).trimStart()
+    // Tracking values are validated and discarded. Never interpret a remote URL
+    // or pass it to Git. Subsection names and ref destinations are case-sensitive.
+    if (section==='remote') {
+      if (key==='url' && rawValue && !/[\s"'#;\\]/.test(rawValue)) continue
+      if (key==='fetch' && rawValue==='+refs/heads/*:refs/remotes/'+subsection+'/*') continue
+      fail('GIT_LAYOUT_UNSUPPORTED')
+    }
+    if (section==='branch') {
+      if (key==='remote' && trackingName(rawValue)) continue
+      if (key==='merge' && rawValue.startsWith('refs/heads/') &&
+          trackingName(rawValue.slice('refs/heads/'.length),true)) continue
+      fail('GIT_LAYOUT_UNSUPPORTED')
+    }
+    if (section==='user' && ['name','email'].includes(key)) continue
+    if (section!=='core') fail('GIT_LAYOUT_UNSUPPORTED')
+    const value=rawValue.toLowerCase()
     if (key==='repositoryformatversion' && value==='0' || key==='bare' && value==='false') continue
     if (key==='autocrlf' && value==='input') { settings.autocrlf=value; continue }
     if (!['true','false'].includes(value)) fail('GIT_LAYOUT_UNSUPPORTED')
@@ -348,7 +375,7 @@ function gitComponent(name) {
 
 // Rebuild a v2 index without stat-cache hits, paths outside the snapshot,
 // assume-unchanged flags, split indexes or provider-supplied cache extensions.
-function gitIndex(data,requireBlob) {
+async function gitIndex(data,requireBlob,checkpoint) {
   if (data.length<32 || data.toString('latin1',0,4)!=='DIRC' ||
       !gitSha1(data.subarray(0,-20)).equals(data.subarray(-20))) fail('GIT_METADATA_INVALID')
   if (data.readUInt32BE(4)!==2) fail('GIT_LAYOUT_UNSUPPORTED')
@@ -369,11 +396,12 @@ function gitIndex(data,requireBlob) {
     const parts=decode(name).split('/')
     if (parts.length>64) fail('GIT_METADATA_TOO_LARGE')
     parts.forEach(gitComponent)
-    requireBlob(data.toString('hex',offset+40,offset+60))
+    await requireBlob(data.toString('hex',offset+40,offset+60))
     data.fill(0,offset,offset+24).fill(0,offset+28,offset+40).fill(0,start+length,next)
     offset=next
   }
   for (let pos=offset;pos<end;) {
+    await checkpoint()
     if (pos+8>end) fail('GIT_METADATA_INVALID')
     if (!['TREE','REUC'].includes(data.toString('latin1',pos,pos+4))) fail('GIT_LAYOUT_UNSUPPORTED')
     pos+=8+data.readUInt32BE(pos+4)
@@ -383,22 +411,30 @@ function gitIndex(data,requireBlob) {
   return Buffer.concat([body,gitSha1(body)])
 }
 
-function gitSnapshot(path,protectedPath,meta,tree,deadline) {
+async function gitSnapshot(path,protectedPath,meta,tree,deadline) {
+  let steps=0, slice=performance.now()
   const head=gitHead({path},{protectedPath})
   if (head.objectFormat==='sha256') fail('GIT_LAYOUT_UNSUPPORTED')
   let entries=0, remaining=gitSnapshotLimit, inflated=gitSnapshotLimit, index, config
   const objects=new Map()
   const write=(file,data,mode=0o600)=>fs.writeFileSync(file,data,{flag:'wx',mode})
-  function checkBudget() {
-    if (performance.now()>=deadline) fail('GIT_TIMEOUT')
+  // Share one slice across directory descent, expanded trees and index blobs.
+  async function checkpoint() {
+    const now=performance.now()
+    if (now>=deadline) fail('GIT_TIMEOUT')
+    if (++steps<32 && now-slice<8) return
+    await new Promise(resolve=>setImmediate(resolve))
+    steps=0
+    slice=performance.now()
+    if (slice>=deadline) fail('GIT_TIMEOUT')
   }
-  function walk(source,target,prefix,depth) {
+  async function walk(source,target,prefix,depth) {
     if (depth>64) fail('GIT_METADATA_TOO_LARGE')
     checkPath(source,false)
     const dir=fs.opendirSync(source,{encoding:'buffer'})
     try {
       for (let entry;(entry=dir.readSync());) {
-        checkBudget()
+        await checkpoint()
         if (++entries>gitEntryLimit) fail('GIT_METADATA_TOO_LARGE')
         const name=decode(entry.name), from=join(source,name), to=join(target,name)
         const part=prefix+name
@@ -412,7 +448,7 @@ function gitSnapshot(path,protectedPath,meta,tree,deadline) {
         const admin=part==='.git' || part.startsWith('.git/')
         if (stat.isDirectory()) {
           if (!admin) fs.mkdirSync(to,{mode:0o700})
-          walk(from,to,part+'/',depth+1)
+          await walk(from,to,part+'/',depth+1)
           continue
         }
         if (stat.size>gitFileLimit || stat.size>remaining) fail('GIT_METADATA_TOO_LARGE')
@@ -430,7 +466,7 @@ function gitSnapshot(path,protectedPath,meta,tree,deadline) {
     } finally { dir.closeSync() }
   }
   for (const name of ['info','objects','refs']) fs.mkdirSync(join(meta,name),{mode:0o700})
-  walk(path,tree,'',0)
+  await walk(path,tree,'',0)
   if (!config || (head.commit && !index)) fail('GIT_LAYOUT_UNSUPPORTED')
   write(join(meta,'config'),config)
   write(join(meta,'HEAD'),(head.commit??'ref: refs/heads/unborn')+'\n')
@@ -438,8 +474,8 @@ function gitSnapshot(path,protectedPath,meta,tree,deadline) {
   // Only loose objects reachable from the current tree and index are needed.
   const copied=new Map()
   let treeEntries=0
-  function copyObject(id,kind,depth=0) {
-    checkBudget()
+  async function copyObject(id,kind,depth=0) {
+    await checkpoint()
     if (depth>64) fail('GIT_METADATA_TOO_LARGE')
     // Count shared subtrees once per occurrence to bound the expanded checkout.
     if (kind==='blob' && copied.get(id)===kind) return
@@ -462,7 +498,7 @@ function gitSnapshot(path,protectedPath,meta,tree,deadline) {
     if (kind==='commit') {
       const match=/^tree ([a-f0-9]{40})\n/.exec(raw.toString('latin1',start,start+46))
       if (!match) fail('GIT_METADATA_INVALID')
-      copyObject(match[1],'tree')
+      await copyObject(match[1],'tree')
     }
     if (kind==='tree') for (let pos=start;pos<raw.length;) {
       if (++treeEntries>gitEntryLimit) fail('GIT_METADATA_TOO_LARGE')
@@ -471,18 +507,33 @@ function gitSnapshot(path,protectedPath,meta,tree,deadline) {
       const mode=raw.toString('latin1',pos,space)
       if (!['100644','100755','40000'].includes(mode)) fail('GIT_LAYOUT_UNSUPPORTED')
       gitComponent(decode(raw.subarray(space+1,end)))
-      copyObject(raw.toString('hex',end+1,end+21),mode==='40000'?'tree':'blob',depth+1)
+      await copyObject(raw.toString('hex',end+1,end+21),mode==='40000'?'tree':'blob',depth+1)
       pos=end+21
     }
   }
-  if (head.commit) copyObject(head.commit,'commit')
-  if (index) write(join(meta,'index'),gitIndex(index,id=>copyObject(id,'blob')))
+  if (head.commit) await copyObject(head.commit,'commit')
+  if (index) write(join(meta,'index'),await gitIndex(index,id=>copyObject(id,'blob'),checkpoint))
+  await checkpoint()
   if (JSON.stringify(head)!==JSON.stringify(gitHead({path},{protectedPath}))) fail('GIT_METADATA_CHANGED')
 }
 
-function gitStatus({path},{protectedPath}={}) {
+let activeGit=0
+async function gitStatus({path},{protectedPath}={}) {
+  if (activeGit>=2) fail('GIT_BUSY')
   if (gitUnavailable()) fail('GIT_UNAVAILABLE')
-  const deadline=performance.now()+5000
+  activeGit++
+  try {
+    const deadline=performance.now()+5000
+    const result=await gitCheckout(path,protectedPath,deadline)
+    if (performance.now()>=deadline) fail('GIT_TIMEOUT')
+    return result
+  } catch (error) {
+    // Async filesystem rejections may contain owner and scratch paths.
+    fail(/^[A-Z][A-Z0-9_]*$/.test(error?.code)?error.code:'IO_ERROR')
+  } finally { activeGit-- }
+}
+
+async function gitCheckout(path,protectedPath,deadline) {
   const parent=os.tmpdir()
   checkPath(parent,false)
   const rel=relative(path,parent)
@@ -492,7 +543,7 @@ function gitStatus({path},{protectedPath}={}) {
     const meta=join(root,'repo'), tree=join(root,'tree')
     fs.mkdirSync(meta,{mode:0o700})
     fs.mkdirSync(tree,{mode:0o700})
-    gitSnapshot(path,protectedPath,meta,tree,deadline)
+    await gitSnapshot(path,protectedPath,meta,tree,deadline)
     const timeout=Math.floor(deadline-performance.now())
     if (timeout<1) fail('GIT_TIMEOUT')
     const env={HOME:root,USERPROFILE:root,XDG_CONFIG_HOME:root,LC_ALL:'C',
@@ -500,17 +551,22 @@ function gitStatus({path},{protectedPath}={}) {
       GIT_ATTR_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'',GIT_NO_LAZY_FETCH:'1',
       GIT_NO_REPLACE_OBJECTS:'1',GIT_OPTIONAL_LOCKS:'0'}
     if (process.platform==='win32') env.SystemRoot='C:\\Windows'
-    const run=childProcess.spawnSync(gitExecutable,['status','--porcelain=v1','-z','--no-renames',
-      '--untracked-files=all','--ignore-submodules=all'],{cwd:root,env,shell:false,windowsHide:true,
-      timeout,killSignal:'SIGKILL',maxBuffer:512*1024,stdio:['ignore','pipe','pipe']})
-    if (run.error?.code==='ETIMEDOUT') fail('GIT_TIMEOUT')
-    if (run.error?.code==='ENOBUFS' || run.stdout?.length>512*1024) fail('GIT_METADATA_TOO_LARGE')
-    if (run.error?.code==='ENOENT') fail('GIT_UNAVAILABLE')
-    if (run.status!==0 || run.error || run.stderr?.length || !Buffer.isBuffer(run.stdout)) fail('GIT_STATUS_FAILED')
-    const counts={clean:!run.stdout.length,staged:0,modified:0,untracked:0,conflicted:0}
-    for (let pos=0;pos<run.stdout.length;) {
-      const end=run.stdout.indexOf(0,pos), code=run.stdout.toString('latin1',pos,pos+2)
-      if (end<pos+4 || run.stdout[pos+2]!==32) fail('GIT_STATUS_FAILED')
+    const maxBuffer=512*1024
+    const {error,stdout,stderr}=await new Promise(resolve=>{
+      childProcess.execFile(gitExecutable,['status','--porcelain=v1','-z','--no-renames',
+        '--untracked-files=all','--ignore-submodules=all'],{cwd:root,env,shell:false,windowsHide:true,
+        encoding:'buffer',timeout,killSignal:'SIGKILL',maxBuffer},
+        (error,stdout,stderr)=>resolve({error,stdout,stderr}))
+    }).catch(()=>fail('GIT_STATUS_FAILED'))
+    if (error?.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER' || error?.code==='ENOBUFS' ||
+        stdout?.length>maxBuffer) fail('GIT_METADATA_TOO_LARGE')
+    if (error?.code==='ENOENT') fail('GIT_UNAVAILABLE')
+    if (error?.killed || error?.code==='ETIMEDOUT' || performance.now()>=deadline) fail('GIT_TIMEOUT')
+    if (error || stderr?.length || !Buffer.isBuffer(stdout)) fail('GIT_STATUS_FAILED')
+    const counts={clean:!stdout.length,staged:0,modified:0,untracked:0,conflicted:0}
+    for (let pos=0;pos<stdout.length;) {
+      const end=stdout.indexOf(0,pos), code=stdout.toString('latin1',pos,pos+2)
+      if (end<pos+4 || stdout[pos+2]!==32) fail('GIT_STATUS_FAILED')
       if (code==='??') counts.untracked++
       else if (['DD','AU','UD','UA','DU','AA','UU'].includes(code)) counts.conflicted++
       else {
@@ -521,7 +577,7 @@ function gitStatus({path},{protectedPath}={}) {
       pos=end+1
     }
     return counts
-  } finally { fs.rmSync(root,{recursive:true,force:true}) }
+  } finally { await fs.promises.rm(root,{recursive:true,force:true}) }
 }
 
 const inputFlags=fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW??0) | (fs.constants.O_NONBLOCK??0)
