@@ -1,4 +1,4 @@
-// Rehearse binary replacement between two fresh packaged stdio workers.
+// Rehearse binary replacement and assembly with disposable packaged stdio workers.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -275,13 +275,97 @@ async function transfer(pkg,work) {
   })
 }
 
+async function assemble(pkg,work) {
+  const root=join(work,'assembly'), state=join(root,'state')
+  mkdirSync(state,{recursive:true,mode:0o700})
+  const side={root,state,machine:'Transfer-assembly'}
+  const partBytes=1024*1024
+  const fixture=Buffer.alloc(partBytes+97)
+  for (let i=0;i<fixture.length;i++) fixture[i]=(i*73^(i>>>3)^0xa5)&255
+  const path=join(root,'assembled.bin'), sha256Full=sha256(fixture)
+  const assembly={path,size:fixture.length,sha256:sha256Full}
+  const expected={created:true,bytes:fixture.length,sha256:sha256Full}
+  const parts=[fixture.subarray(0,partBytes),fixture.subarray(partBytes)].map((bytes,index)=>{
+    const path=join(root,`transfer-${sha256Full}-${index}.part`), digest=sha256(bytes)
+    return {bytes,path,id:`assembly-part-${index}`,args:{path,sha256:digest,contentBase64:bytes.toString('base64')}}
+  })
+  const [first,last]=parts
+  const id='assemble'
+  const noProof=()=>assert(!readdirSync(root).some(name=>name.startsWith('.twin-')))
+  const absent=path=>assert.equal(lstatSync(path,{throwIfNoEntry:false}),undefined)
+  function checkFile(path,bytes) {
+    const stat=lstatSync(path,{bigint:true})
+    assert(stat.isFile() && stat.nlink===1n && readFileSync(path).equals(bytes))
+    return {dev:stat.dev,ino:stat.ino}
+  }
+  async function checkHash(client,path,bytes) {
+    assert.deepEqual(await client.read('file.hash',{path},readBudget),{size:bytes.length,sha256:sha256(bytes)})
+  }
+  async function deliverPart(client,part) {
+    assert.deepEqual(await client.run('file.create_binary',part.args,part.id),
+      {created:true,bytes:part.bytes.length,sha256:part.args.sha256})
+    await checkHash(client,part.path,part.bytes)
+    checkFile(part.path,part.bytes)
+    return receipt(client,part.id,'file.create_binary',side.machine)
+  }
+
+  let firstClaim,lastClaim,partIdentities
+  await cycle(pkg,side,false,async client=>{
+    firstClaim=await deliverPart(client,first)
+    absent(last.path)
+    absent(path)
+    noProof()
+  })
+  await cycle(pkg,side,true,async client=>{
+    assert.deepEqual(await receipt(client,first.id,'file.create_binary',side.machine),firstClaim)
+    await checkHash(client,first.path,first.bytes)
+    lastClaim=await deliverPart(client,last)
+    partIdentities=parts.map(part=>checkFile(part.path,part.bytes))
+    absent(path)
+    noProof()
+    client.drop('file.assemble_binary',assembly,id)
+  })
+  // The worker has drained the unread reply and exited before the fixture is touched again.
+  const identity=checkFile(path,fixture)
+  for (const [index,part] of parts.entries()) {
+    assert.deepEqual(checkFile(part.path,part.bytes),partIdentities[index])
+    rmSync(part.path)
+  }
+  noProof()
+
+  await cycle(pkg,side,false,async client=>{
+    for (const [part,claim] of [[first,firstClaim],[last,lastClaim]]) {
+      absent(part.path)
+      assert.deepEqual(await receipt(client,part.id,'file.create_binary',side.machine),claim)
+    }
+    const claim=await receipt(client,id,'file.assemble_binary',side.machine)
+    await checkHash(client,path,fixture)
+    assert.deepEqual(await client.run('file.assemble_binary',assembly,id),expected)
+    assert.deepEqual(checkFile(path,fixture),identity)
+
+    const edit=Buffer.from([0x00,0xff,0x80])
+    writeFileSync(path,edit)
+    assert.deepEqual(await client.run('file.assemble_binary',assembly,id),expected)
+    assert.deepEqual(checkFile(path,edit),identity)
+    rmSync(path)
+    assert.deepEqual(await client.run('file.assemble_binary',assembly,id),expected)
+    absent(path)
+    for (const part of parts) absent(part.path)
+    noProof()
+    assert.deepEqual(await receipt(client,id,'file.assemble_binary',side.machine),claim)
+  })
+}
+
 try {
   const pkg=packageLayout()
   const parent=fileURLToPath(new URL('../refuse/',import.meta.url))
   mkdirSync(parent,{recursive:true})
   assert(lstatSync(parent).isDirectory() && relative(parent,realpathSync.native(parent))==='')
   const work=mkdtempSync(join(parent,'transfer-'))
-  try { await transfer(pkg,work) }
+  try {
+    await transfer(pkg,work)
+    await assemble(pkg,work)
+  }
   finally { rmSync(work,{recursive:true,force:true,maxRetries:5,retryDelay:100}) }
   console.log(JSON.stringify({stage,status:'PASS'}))
 } catch { process.exitCode=1 }
