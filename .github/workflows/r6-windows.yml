@@ -1,0 +1,52 @@
+name: R6 Windows verification
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r6-windows-gamepc
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'crazytaxzi/gogo' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'crazytaxzi' &&
+      github.triggering_actor == 'crazytaxzi' &&
+      (github.event_name == 'workflow_dispatch' ||
+        (github.event_name == 'push' &&
+          github.event.deleted == false &&
+          github.event.forced == false &&
+          endsWith(github.event.head_commit.message, '[r6-verify]')))
+    runs-on: [self-hosted, Windows, X64, gogo-gamepc]
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Verify exact event context
+        run: |
+          if (@('workflow_dispatch', 'push') -cnotcontains $env:GITHUB_EVENT_NAME -or
+              $env:GITHUB_REPOSITORY -cne 'crazytaxzi/gogo' -or
+              $env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:GITHUB_ACTOR -cne 'crazytaxzi' -or
+              $env:GITHUB_TRIGGERING_ACTOR -cne 'crazytaxzi') {
+            throw 'EVENT_NOT_ALLOWED'
+          }
+      - name: Check out the event commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          submodules: false
+          lfs: false
+          show-progress: false
+      - name: Verify Windows tests and disposable package
+        run: ./scripts/Verify-Runner.ps1 -ExpectedCommit $env:GITHUB_SHA
