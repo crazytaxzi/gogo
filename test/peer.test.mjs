@@ -311,7 +311,8 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   const previousRegistry=['system.info','file.inspect','file.read','file.hash','directory.list','file.search',
     'file.stage','file.apply','file.rollback','file.recover','file.discard']
   const inventory=['drive.list','process.list','service.list','event.system','event.application']
-  const nativeReads=['network.list','media.jpeg','media.wav']
+  const gitAndDocker=['git.status','docker.list']
+  const nativeReads=['network.list','media.jpeg','media.wav',...gitAndDocker]
   const binaryStage='file.stage_binary'
   const laterHandlers=['git.head','log.read','drive.inspect','file.find','media.inspect',...inventory,...nativeReads,binaryStage]
   const releasedRevisions={
@@ -366,6 +367,11 @@ test('published catalog seeds and owner collisions converge with a fresh native 
       const binary=await app.dispatch('capabilities.describe',{ref:'host.'+binaryStage})
       assert.equal(binary.handler,binaryStage)
       assert.equal(binary.readOnly,false)
+      for (const id of gitAndDocker) {
+        const tool=await app.dispatch('capabilities.describe',{ref:'host.'+id})
+        assert.equal(tool.handler,id)
+        assert.equal(tool.readOnly,true)
+      }
       const rows=await list(app)
       assert.equal(rows.find(row=>row.id==='git.head').conflict,true)
       assert.equal(rows.find(row=>row.id==='log.read').enabled,false)

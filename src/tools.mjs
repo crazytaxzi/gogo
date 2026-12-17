@@ -1,9 +1,10 @@
 import fs from 'node:fs'
+import http from 'node:http'
 import os from 'node:os'
 import childProcess from 'node:child_process'
 import { dirname, join, normalize, parse, relative, sep, isAbsolute } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
-import { crc32 } from 'node:zlib'
+import { crc32, inflateSync } from 'node:zlib'
 
 const maxEdit = 1024 * 1024
 const digest = data => createHash('sha256').update(data).digest('hex')
@@ -111,6 +112,11 @@ const gitHeadLimit=1024
 const packedRefsLimit=1024*1024
 
 function gitText(name,limit,protectedPath,optional=false) {
+  const data=gitBytes(name,limit,protectedPath,optional)
+  if (data!==undefined) return decode(data)
+}
+
+function gitBytes(name,limit,protectedPath,optional=false) {
   function inspect() {
     checkPath(name,true)
     if (protectedPath?.(name)) fail('PROTECTED_STATE')
@@ -136,7 +142,7 @@ function gitText(name,limit,protectedPath,optional=false) {
     const data=bytes(fd,0,Number(initial.size)+1)
     if (BigInt(data.length)!==initial.size || !same(initial,fs.fstatSync(fd,{bigint:true})) ||
         !same(initial,inspect())) fail('GIT_METADATA_CHANGED')
-    return decode(data)
+    return data
   } finally { fs.closeSync(fd) }
 }
 
@@ -278,6 +284,234 @@ function gitHead({path},{protectedPath}={}) {
   if (commit!==undefined && (!objectId.test(commit) || /^0+$/.test(commit))) fail('GIT_METADATA_INVALID')
   return {state:branch?(commit?'branch':'unborn'):'detached',branch,commit:commit??null,
     objectFormat:commit?(commit.length===40?'sha1':'sha256'):null}
+}
+
+const gitExecutable=process.platform==='win32'?'C:\\Program Files\\Git\\cmd\\git.exe':
+  process.platform==='linux'?'/usr/bin/git':null
+const gitFileLimit=8*1024*1024
+const gitSnapshotLimit=32*1024*1024
+const gitEntryLimit=4096
+const gitSha1=data=>createHash('sha1').update(data).digest()
+
+function gitUnavailable() {
+  if (!gitExecutable) return 'GIT_UNAVAILABLE'
+  try {
+    checkPath(gitExecutable,false)
+    if (!fs.lstatSync(gitExecutable).isFile()) return 'GIT_UNAVAILABLE'
+    fs.accessSync(gitExecutable,fs.constants.X_OK)
+  } catch { return 'GIT_UNAVAILABLE' }
+}
+
+// Never feed the owner's configuration to Git, even through a temporary file.
+function gitSettings(data) {
+  if (data.length>65536) fail('GIT_METADATA_TOO_LARGE')
+  let section
+  const settings={filemode:process.platform!=='win32',ignorecase:process.platform==='win32',
+    autocrlf:process.platform==='win32'}
+  for (const raw of decode(data).split(/\r?\n/)) {
+    const line=raw.trim().toLowerCase()
+    if (!line || /^[#;]/.test(line)) continue
+    if (line==='[core]' || line==='[user]') { section=line; continue }
+    const pair=/^([a-z]+)\s*=\s*(.*)$/.exec(line)
+    if (!pair || !section || line.endsWith('\\') || line.includes('\0')) fail('GIT_LAYOUT_UNSUPPORTED')
+    const [,key,value]=pair
+    if (section==='[user]' && ['name','email'].includes(key)) continue
+    if (section!=='[core]') fail('GIT_LAYOUT_UNSUPPORTED')
+    if (key==='repositoryformatversion' && value==='0' || key==='bare' && value==='false') continue
+    if (key==='autocrlf' && value==='input') { settings.autocrlf=value; continue }
+    if (!['true','false'].includes(value)) fail('GIT_LAYOUT_UNSUPPORTED')
+    if (Object.hasOwn(settings,key)) settings[key]=value
+    else if (!['logallrefupdates','symlinks'].includes(key)) fail('GIT_LAYOUT_UNSUPPORTED')
+  }
+  return '[core]\n'+Object.entries(settings).map(([key,value])=>key+'='+value+'\n').join('')
+}
+
+function gitComponent(name) {
+  if (Buffer.byteLength(name)>255) fail('GIT_METADATA_TOO_LARGE')
+  if (/^\.twin-/i.test(name)) fail('UNSAFE_PATH')
+  if (!name || name==='.' || name==='..' || /[\\/:\0]/.test(name) ||
+      /^(?:\.git|\.gitmodules|\.gitattributes|git~[0-9]+)[ .]*$/i.test(name) ||
+      (process.platform==='win32' && (/[. ]$/.test(name) ||
+        /^(?:con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(?:\.|$)/i.test(name))))
+    fail('GIT_LAYOUT_UNSUPPORTED')
+}
+
+// Rebuild a v2 index without stat-cache hits, paths outside the snapshot,
+// assume-unchanged flags, split indexes or provider-supplied cache extensions.
+function gitIndex(data,requireBlob) {
+  if (data.length<32 || data.toString('latin1',0,4)!=='DIRC' ||
+      !gitSha1(data.subarray(0,-20)).equals(data.subarray(-20))) fail('GIT_METADATA_INVALID')
+  if (data.readUInt32BE(4)!==2) fail('GIT_LAYOUT_UNSUPPORTED')
+  const count=data.readUInt32BE(8), end=data.length-20
+  if (count>gitEntryLimit) fail('GIT_METADATA_TOO_LARGE')
+  let offset=12, previous, previousStage
+  for (let i=0;i<count;i++) {
+    if (offset+62>=end) fail('GIT_METADATA_INVALID')
+    const flags=data.readUInt16BE(offset+60), mode=data.readUInt32BE(offset+24)
+    if ((flags&0xc000) || ![0o100644,0o100755].includes(mode)) fail('GIT_LAYOUT_UNSUPPORTED')
+    const length=flags&4095, start=offset+62, next=offset+Math.ceil((63+length)/8)*8
+    if (next>end || length===4095 || data.indexOf(0,start)!==start+length) fail('GIT_METADATA_INVALID')
+    const name=data.subarray(start,start+length), stage=(flags>>12)&3
+    const order=previous?previous.compare(name):-1
+    if (order>0 || (order===0 && (!previousStage || stage<=previousStage))) fail('GIT_METADATA_INVALID')
+    previous=name
+    previousStage=stage
+    const parts=decode(name).split('/')
+    if (parts.length>64) fail('GIT_METADATA_TOO_LARGE')
+    parts.forEach(gitComponent)
+    requireBlob(data.toString('hex',offset+40,offset+60))
+    data.fill(0,offset,offset+24).fill(0,offset+28,offset+40).fill(0,start+length,next)
+    offset=next
+  }
+  for (let pos=offset;pos<end;) {
+    if (pos+8>end) fail('GIT_METADATA_INVALID')
+    if (!['TREE','REUC'].includes(data.toString('latin1',pos,pos+4))) fail('GIT_LAYOUT_UNSUPPORTED')
+    pos+=8+data.readUInt32BE(pos+4)
+    if (pos>end) fail('GIT_METADATA_INVALID')
+  }
+  const body=data.subarray(0,offset)
+  return Buffer.concat([body,gitSha1(body)])
+}
+
+function gitSnapshot(path,protectedPath,meta,tree,deadline) {
+  const head=gitHead({path},{protectedPath})
+  if (head.objectFormat==='sha256') fail('GIT_LAYOUT_UNSUPPORTED')
+  let entries=0, remaining=gitSnapshotLimit, inflated=gitSnapshotLimit, index, config
+  const objects=new Map()
+  const write=(file,data,mode=0o600)=>fs.writeFileSync(file,data,{flag:'wx',mode})
+  function checkBudget() {
+    if (performance.now()>=deadline) fail('GIT_TIMEOUT')
+  }
+  function walk(source,target,prefix,depth) {
+    if (depth>64) fail('GIT_METADATA_TOO_LARGE')
+    checkPath(source,false)
+    const dir=fs.opendirSync(source,{encoding:'buffer'})
+    try {
+      for (let entry;(entry=dir.readSync());) {
+        checkBudget()
+        if (++entries>gitEntryLimit) fail('GIT_METADATA_TOO_LARGE')
+        const name=decode(entry.name), from=join(source,name), to=join(target,name)
+        const part=prefix+name
+        if (protectedPath?.(from)) fail('PROTECTED_STATE')
+        const stat=fs.lstatSync(from)
+        if (stat.isSymbolicLink() || relative(from,fs.realpathSync.native(from))!=='' ||
+            (!stat.isDirectory() && (!stat.isFile() || stat.nlink!==1))) fail('UNSAFE_PATH')
+        if (part!=='.git') gitComponent(name)
+        if (/^\.git\/(?:worktrees|modules|commondir|reftable|refs\/replace\/.+|config\.worktree|objects\/info\/.+|objects\/pack\/.+|info\/(?:attributes|grafts)|hooks\/(?!.*\.sample$).+|.*\.lock)$/i.test(part))
+          fail('GIT_LAYOUT_UNSUPPORTED')
+        const admin=part==='.git' || part.startsWith('.git/')
+        if (stat.isDirectory()) {
+          if (!admin) fs.mkdirSync(to,{mode:0o700})
+          walk(from,to,part+'/',depth+1)
+          continue
+        }
+        if (stat.size>gitFileLimit || stat.size>remaining) fail('GIT_METADATA_TOO_LARGE')
+        const data=gitBytes(from,Math.min(remaining,gitFileLimit),protectedPath)
+        remaining-=data.length
+        if (!admin) write(to,data,0o600|(stat.mode&0o100))
+        else if (part==='.git/config') config=gitSettings(data)
+        else if (part==='.git/index') index=data
+        else if (part.toLowerCase()==='.git/packed-refs' && /[ \t]refs\/replace\//i.test(decode(data)))
+          fail('GIT_LAYOUT_UNSUPPORTED')
+        else if (part==='.git/info/exclude') write(join(meta,'info','exclude'),data)
+        else if (/^\.git\/objects\/[a-f0-9]{2}\/[a-f0-9]{38}$/.test(part))
+          objects.set(part.slice(13).replace('/',''),data)
+      }
+    } finally { dir.closeSync() }
+  }
+  for (const name of ['info','objects','refs']) fs.mkdirSync(join(meta,name),{mode:0o700})
+  walk(path,tree,'',0)
+  if (!config || (head.commit && !index)) fail('GIT_LAYOUT_UNSUPPORTED')
+  write(join(meta,'config'),config)
+  write(join(meta,'HEAD'),(head.commit??'ref: refs/heads/unborn')+'\n')
+
+  // Only loose objects reachable from the current tree and index are needed.
+  const copied=new Map()
+  let treeEntries=0
+  function copyObject(id,kind,depth=0) {
+    checkBudget()
+    if (depth>64) fail('GIT_METADATA_TOO_LARGE')
+    // Count shared subtrees once per occurrence to bound the expanded checkout.
+    if (kind==='blob' && copied.get(id)===kind) return
+    const compressed=objects.get(id)
+    if (!compressed || (copied.has(id) && copied.get(id)!==kind)) fail('GIT_METADATA_INVALID')
+    let raw
+    try { raw=inflateSync(compressed,{maxOutputLength:Math.min(gitFileLimit+64,inflated)+1}) }
+    catch (error) { fail(error.code==='ERR_BUFFER_TOO_LARGE'?'GIT_METADATA_TOO_LARGE':'GIT_METADATA_INVALID') }
+    inflated-=raw.length
+    const start=raw.indexOf(0)+1
+    if (inflated<0 || raw.length-start>gitFileLimit) fail('GIT_METADATA_TOO_LARGE')
+    if (!start || raw.toString('latin1',0,start-1)!==kind+' '+(raw.length-start) ||
+        gitSha1(raw).toString('hex')!==id) fail('GIT_METADATA_INVALID')
+    if (!copied.has(id)) {
+      const bucket=join(meta,'objects',id.slice(0,2))
+      fs.mkdirSync(bucket,{recursive:true,mode:0o700})
+      write(join(bucket,id.slice(2)),compressed)
+      copied.set(id,kind)
+    }
+    if (kind==='commit') {
+      const match=/^tree ([a-f0-9]{40})\n/.exec(raw.toString('latin1',start,start+46))
+      if (!match) fail('GIT_METADATA_INVALID')
+      copyObject(match[1],'tree')
+    }
+    if (kind==='tree') for (let pos=start;pos<raw.length;) {
+      if (++treeEntries>gitEntryLimit) fail('GIT_METADATA_TOO_LARGE')
+      const end=raw.indexOf(0,pos), space=raw.indexOf(32,pos)
+      if (space<pos || space>=end || end+21>raw.length) fail('GIT_METADATA_INVALID')
+      const mode=raw.toString('latin1',pos,space)
+      if (!['100644','100755','40000'].includes(mode)) fail('GIT_LAYOUT_UNSUPPORTED')
+      gitComponent(decode(raw.subarray(space+1,end)))
+      copyObject(raw.toString('hex',end+1,end+21),mode==='40000'?'tree':'blob',depth+1)
+      pos=end+21
+    }
+  }
+  if (head.commit) copyObject(head.commit,'commit')
+  if (index) write(join(meta,'index'),gitIndex(index,id=>copyObject(id,'blob')))
+  if (JSON.stringify(head)!==JSON.stringify(gitHead({path},{protectedPath}))) fail('GIT_METADATA_CHANGED')
+}
+
+function gitStatus({path},{protectedPath}={}) {
+  if (gitUnavailable()) fail('GIT_UNAVAILABLE')
+  const deadline=performance.now()+5000
+  const parent=os.tmpdir()
+  checkPath(parent,false)
+  const rel=relative(path,parent)
+  if (!isAbsolute(rel) && rel!=='..' && !rel.startsWith('..'+sep)) fail('UNSAFE_PATH')
+  const root=fs.mkdtempSync(join(parent,'twin-git-'))
+  try {
+    const meta=join(root,'repo'), tree=join(root,'tree')
+    fs.mkdirSync(meta,{mode:0o700})
+    fs.mkdirSync(tree,{mode:0o700})
+    gitSnapshot(path,protectedPath,meta,tree,deadline)
+    const timeout=Math.floor(deadline-performance.now())
+    if (timeout<1) fail('GIT_TIMEOUT')
+    const env={HOME:root,USERPROFILE:root,XDG_CONFIG_HOME:root,LC_ALL:'C',
+      GIT_DIR:meta,GIT_WORK_TREE:tree,GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:join(root,'none'),
+      GIT_ATTR_NOSYSTEM:'1',GIT_TERMINAL_PROMPT:'0',GIT_ALLOW_PROTOCOL:'',GIT_NO_LAZY_FETCH:'1',
+      GIT_NO_REPLACE_OBJECTS:'1',GIT_OPTIONAL_LOCKS:'0'}
+    if (process.platform==='win32') env.SystemRoot='C:\\Windows'
+    const run=childProcess.spawnSync(gitExecutable,['status','--porcelain=v1','-z','--no-renames',
+      '--untracked-files=all','--ignore-submodules=all'],{cwd:root,env,shell:false,windowsHide:true,
+      timeout,killSignal:'SIGKILL',maxBuffer:512*1024,stdio:['ignore','pipe','pipe']})
+    if (run.error?.code==='ETIMEDOUT') fail('GIT_TIMEOUT')
+    if (run.error?.code==='ENOBUFS' || run.stdout?.length>512*1024) fail('GIT_METADATA_TOO_LARGE')
+    if (run.error?.code==='ENOENT') fail('GIT_UNAVAILABLE')
+    if (run.status!==0 || run.error || run.stderr?.length || !Buffer.isBuffer(run.stdout)) fail('GIT_STATUS_FAILED')
+    const counts={clean:!run.stdout.length,staged:0,modified:0,untracked:0,conflicted:0}
+    for (let pos=0;pos<run.stdout.length;) {
+      const end=run.stdout.indexOf(0,pos), code=run.stdout.toString('latin1',pos,pos+2)
+      if (end<pos+4 || run.stdout[pos+2]!==32) fail('GIT_STATUS_FAILED')
+      if (code==='??') counts.untracked++
+      else if (['DD','AU','UD','UA','DU','AA','UU'].includes(code)) counts.conflicted++
+      else {
+        if (!/^[ MAD][ MD]$/.test(code) || code==='  ') fail('GIT_STATUS_FAILED')
+        if (code[0]!==' ') counts.staged++
+        if (code[1]!==' ') counts.modified++
+      }
+      pos=end+1
+    }
+    return counts
+  } finally { fs.rmSync(root,{recursive:true,force:true}) }
 }
 
 function read({path,offset=0,length=8192,encoding='utf8'}) {
@@ -1045,7 +1279,90 @@ function inspectWav({path}) {
   })
 }
 
+const dockerMaxBytes=4*1024*1024
+const dockerStates=new Set(['created','restarting','running','removing','paused','exited','dead'])
+const dockerId=/^[0-9a-f]{64}$/
+const dockerName=/^\/([A-Za-z0-9][A-Za-z0-9_.-]*)$/
+
+function dockerSocket() {
+  switch (os.platform()) {
+    case 'win32': return '\\\\.\\pipe\\docker_engine'
+    case 'linux': return '/var/run/docker.sock'
+  }
+}
+
+async function dockerBytes() {
+  const socketPath=dockerSocket()
+  if (!socketPath) fail('DOCKER_UNAVAILABLE')
+  const signal=AbortSignal.timeout(5000)
+  let abortPending
+  try {
+    const response=await new Promise((resolve,reject)=>{
+      const request=http.request({socketPath,path:'/containers/json?all=1',method:'GET',
+        agent:false,maxHeaderSize:8192,signal},incoming=>{
+        incoming.on('error',reject)
+        resolve(incoming)
+      })
+      request.on('error',reject)
+      request.once('close',reject)
+      abortPending=reject
+      signal.addEventListener('abort',abortPending,{once:true})
+      request.end()
+    })
+    try {
+      if (response.statusCode===401 || response.statusCode===403) fail('ACCESS_DENIED')
+      if (response.statusCode!==200) fail('DOCKER_INVALID_RESPONSE')
+      const length=response.headers['content-length']
+      const encoding=response.headers['content-encoding']
+      if (length!==undefined && (typeof length!=='string' || !/^[0-9]+$/.test(length) ||
+          Number(length)>dockerMaxBytes)) fail('DOCKER_INVALID_RESPONSE')
+      if (encoding!==undefined && encoding.toLowerCase()!=='identity') fail('DOCKER_INVALID_RESPONSE')
+      const body=Buffer.allocUnsafe(length===undefined?dockerMaxBytes:Number(length))
+      let received=0
+      for await (const chunk of response) {
+        if (!Buffer.isBuffer(chunk) || chunk.length>body.length-received) fail('DOCKER_INVALID_RESPONSE')
+        received+=chunk.copy(body,received)
+      }
+      if (!response.complete || (length!==undefined && received!==body.length)) fail('DOCKER_INVALID_RESPONSE')
+      return body.subarray(0,received)
+    } finally {
+      response.destroy()
+    }
+  } catch (error) {
+    if (signal.aborted || error?.code==='ETIMEDOUT') fail('DOCKER_TIMEOUT')
+    if (['EACCES','EPERM','ACCESS_DENIED'].includes(error?.code)) fail('ACCESS_DENIED')
+    if (['ENOENT','ECONNREFUSED'].includes(error?.code)) fail('DOCKER_UNAVAILABLE')
+    fail('DOCKER_INVALID_RESPONSE')
+  } finally {
+    if (abortPending) signal.removeEventListener('abort',abortPending)
+  }
+}
+
+async function listDocker({offset=0,limit=25},{fitsResponse}={}) {
+  const body=await dockerBytes()
+  let containers
+  try { containers=JSON.parse(decode(body)) }
+  catch { fail('DOCKER_INVALID_RESPONSE') }
+  if (!Array.isArray(containers)) fail('DOCKER_INVALID_RESPONSE')
+  const rows=containers.map(container=>{
+    if (!container || typeof container!=='object') fail('DOCKER_INVALID_RESPONSE')
+    const {Id,Names,State}=container
+    const name=Array.isArray(Names) && typeof Names[0]==='string' && dockerName.exec(Names[0])
+    if (typeof Id!=='string' || !dockerId.test(Id) || !name || !dockerStates.has(State))
+      fail('DOCKER_INVALID_RESPONSE')
+    return {id:Id,name:name[1],state:State}
+  })
+  rows.sort((left,right)=>compareOrdinal(left.id,right.id))
+  for (let index=1;index<rows.length;index++) {
+    if (rows[index].id===rows[index-1].id) fail('DOCKER_INVALID_RESPONSE')
+  }
+  const items=rows.slice(offset,offset+limit)
+  return boundedInventoryPage(items,offset,offset+items.length<rows.length,fitsResponse)
+}
+
 export const tools=[
+  {...tool('docker.list','List Docker containers','List local Docker container names, IDs and states, including stopped containers. Continue with nextOffset until null.',{offset:{...integer(1000000,0),default:0},limit:{...limit,default:25}},[],listDocker),
+    unavailable:()=>dockerSocket()?undefined:'DOCKER_UNAVAILABLE'},
   tool('media.wav','Inspect WAV header','Read PCM channels, sample rate, bit depth and data size without reading samples. Metadata is limited to 256 KiB.',{path},['path'],inspectWav),
   tool('media.jpeg','Inspect JPEG header','Read dimensions and progressive status from an 8-bit JPEG frame header within 256 KiB without decoding the image.',{path},['path'],inspectJpeg),
   tool('network.list','List network interfaces','List local interface names and addresses from a fresh snapshot. Continue with nextOffset until null.',{offset:{...integer(1000000,0),default:0},limit:{...limit,default:25}},[],listNetwork),
@@ -1073,6 +1390,7 @@ export const tools=[
   tool('log.read','Read filtered log lines','Read complete UTF-8 lines with optional literal and severity filters.',logProperties,['path'],readLog),
   tool('file.find','Find file content','Find overlapping zero-based byte offsets of case-sensitive literal UTF-8 in a regular file. Continue even on empty pages until eof.',{path,query:string(256),maxBytes:{...integer(65536),default:16384,description:'Candidate byte positions per page.'},limit:{...limit,default:50},cursor:{...string(146),description:'Continuation for the same path, query and unchanged file.'}},['path','query'],findFile),
   tool('media.inspect','Inspect image header','Read PNG or GIF format and pixel dimensions from up to 33 header bytes without decoding or validating the full image.',{path},['path'],inspectMedia),
+  {...tool('git.status','Git checkout status','Count staged, modified, untracked and conflicted paths in a bounded local SHA-1 checkout snapshot.',{path},['path'],gitStatus),unavailable:gitUnavailable},
   tool('git.head','Git checkout identity','Read the current branch and commit ID from a local Git checkout.',{path},['path'],gitHead),
   tool('directory.list','List directory','List up to 100 immediate entries.',{path,limit},['path'],walk),
   tool('file.search','Search filenames','Find names containing query recursively, scanning up to 4096 entries.',

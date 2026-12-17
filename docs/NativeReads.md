@@ -4,7 +4,7 @@ Use the local MCP worker with files and directories the running account can read
 
 ## Existing tool names
 
-Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `drive.inspect`, `git.head`, `log.read`, `file.find`, `media.inspect`, `network.list`, `media.jpeg`, `media.wav`, `event.system` or `event.application` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
+Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `drive.inspect`, `git.head`, `git.status`, `log.read`, `file.find`, `media.inspect`, `network.list`, `docker.list`, `media.jpeg`, `media.wav`, `event.system` or `event.application` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
 
 ## Check space before writing
 
@@ -51,6 +51,30 @@ Pass the absolute root of an ordinary checkout with a `.git` directory.
 The result reports whether HEAD identifies a branch, is detached or refers to an unborn branch. It reports the branch and stored commit ID when available. The object format is inferred from a 40- or 64-digit hexadecimal ID and is null for an unborn branch. The handler reads local HEAD and ref metadata directly. It launches no Git subprocess and makes no repository changes. It does not verify commit objects or report worktree changes. Linked worktrees, bare repositories and reftable storage are outside this workflow. Branch names are limited to 128 UTF-8 bytes, HEAD and loose refs to 1 KiB, and packed refs to 1 MiB.
 
 For compact calls, use `capabilities.define` with explicit `mode: "read"`, keeping the same outer response budget and handler arguments.
+
+## Count changes in a Git checkout
+
+Pass the absolute root of an ordinary local SHA-1 checkout with a `.git` directory. `host.git.status` supports a detached HEAD and a branch with no commits. It uses the Git executable at `/usr/bin/git` on Linux or `C:\Program Files\Git\cmd\git.exe` on Windows. The worker needs read access to the checkout and a writable temporary directory outside it.
+
+```jsonl
+{"jsonrpc":"2.0","id":30,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.git.status","args":{"path":"C:\\scratch\\checkout"}}}}
+```
+
+A tracked path staged and then edited again plus one new untracked path gives this `structuredContent`.
+
+```json
+{"clean":false,"staged":1,"modified":1,"untracked":1,"conflicted":0}
+```
+
+`staged` counts index changes. `modified` counts tracked working-tree changes, including unstaged deletions. `untracked` counts individual untracked, unignored paths. `conflicted` counts unresolved paths separately. A path can count once as staged and once as modified. Rename detection is disabled, so a rename is counted as the underlying deletion and addition. `clean` is true when all four counts are zero. Results contain counts only.
+
+The worker runs Git against a disposable snapshot and leaves the original checkout untouched. Repository ignore rules from `.gitignore` and `.git/info/exclude` apply inside the snapshot. Global and system Git rules are excluded. The snapshot defaults to automatic CRLF conversion on Windows and no conversion on Linux unless the local configuration sets `core.autocrlf`. The read is a non-atomic snapshot. Pause worktree and index changes if you need a stable count.
+
+The handler supports loose objects and a version 2 index. It refuses protected state, reserved `.twin-` paths, links, linked worktrees, submodules, replacement refs, packed objects, alternate object stores and unsupported index extensions. Configuration is limited to basic `[core]` and `[user]` settings. Active hooks, includes, filters, filesystem-monitor settings and `.gitattributes` are outside the supported layout.
+
+Snapshot and Git execution share a 5-second budget. Limits include 4,096 directory entries, 4,096 index entries, 4,096 expanded tree entries, 64 levels of nesting, 255 bytes per path component, 64 KiB of local configuration, 8 MiB per file, 32 MiB of input data and a separate 32 MiB limit on expanded Git objects. The subprocess output limit is 512 KiB. A blocked filesystem call can delay the deadline check.
+
+For `GIT_UNAVAILABLE`, check the fixed Git path for this platform. For `GIT_REPOSITORY_NOT_FOUND`, check that `path` is the checkout root. For `GIT_LAYOUT_UNSUPPORTED`, use an ordinary local checkout with supported metadata. For `GIT_METADATA_INVALID` or `GIT_STATUS_FAILED`, check the checkout in your usual Git workflow before retrying. For `GIT_METADATA_CHANGED`, retry while the checkout is idle. For `GIT_METADATA_TOO_LARGE` or `GIT_TIMEOUT`, use a smaller checkout.
 
 ## Find a literal in a file
 
@@ -125,6 +149,26 @@ A first page containing a loopback address can look like this when more addresse
 ```
 
 Rows are sorted in ordinal order by name, address and family, then by `internal`. Optional integer arguments are `offset` (0–1,000,000, default 0) and `limit` (1–100, default 25). Pass `nextOffset` as the next `offset` until it is `null`. A response budget can shorten a page. For `RESULT_TOO_LARGE`, raise `maxResponseBytes` within the [response limits](INTERFACES.md#response-budgets-and-continuation). Each page uses a fresh local snapshot, so interface changes can cause repeats or omissions. Restart at `offset: 0` if the snapshot changes during paging.
+
+## List local Docker containers
+
+Run the local worker where Docker Engine is accessible to the worker account. `host.docker.list` uses the fixed `\\.\pipe\docker_engine` named pipe on Windows or `/var/run/docker.sock` on Linux. The read includes running and stopped containers visible through that endpoint. Docker command-line contexts and `DOCKER_HOST` have no effect on the connection.
+
+```jsonl
+{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"capabilities.define","arguments":{"mode":"read","ref":"host.docker.list","args":{"limit":1},"maxResponseBytes":2048}}}
+```
+
+A page containing a stopped container can look like this in `structuredContent`.
+
+```json
+{"items":[{"id":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","name":"demo-worker","state":"exited"}],"nextOffset":null}
+```
+
+Rows include the 64-character lowercase hexadecimal container `id`, its primary `name` without the leading slash, and its `state` (`created`, `restarting`, `running`, `removing`, `paused`, `exited` or `dead`). The response omits configuration, command lines and environment variables. Container names may still reveal local workload details.
+
+Rows are sorted by container ID. Optional integer arguments are `offset` (0–1,000,000, default 0) and `limit` (1–100, default 25). Pass `nextOffset` as the next `offset` until it is `null`. A response budget can shorten a page. For `RESULT_TOO_LARGE`, raise `maxResponseBytes` within the [response limits](INTERFACES.md#response-budgets-and-continuation). Each call reads a fresh snapshot, so container creation or removal can shift offsets between calls.
+
+The Engine request has a 5-second deadline. The provider allows up to 4 MiB for the response body and 8 KiB for HTTP headers before paging the result. The endpoint is checked when the tool is read. For `DOCKER_UNAVAILABLE`, check that the worker runs on Windows or Linux and that Engine is listening on the fixed endpoint. For `ACCESS_DENIED`, check the worker account's permissions. On `DOCKER_TIMEOUT`, retry when Engine is responsive. For `DOCKER_INVALID_RESPONSE`, check for an oversized reply or an incompatible Engine response from the fixed endpoint.
 
 ## Local Windows inventory
 
