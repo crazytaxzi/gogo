@@ -36,6 +36,16 @@ The [local jobs](Jobs.md) suites exercise worker and scheduler recovery, bounded
 
 [Native read workflows](NativeReads.md) exercises the standalone worker through real stdio in both MCP profiles. The regression checks file metadata, hashes, range reconstruction, bounded listing and filename search, and refusal of unsupported inputs. The dedicated log and Git tests use disposable fixtures to check log filters and continuation, and Git HEAD metadata and invalid layouts.
 
+## Windows inventory verification
+
+Use the ordinary service package on a local Windows drive. Run the following command with its absolute executable path. The verifier queries the existing RPC service status, starts disposable stdio workers in both profiles and checks live drive, process and service pages. It never registers a service or sends control commands.
+
+```powershell
+node scripts/Verify-Inventory.mjs "$exe"
+```
+
+Expect a PASS summary for both profiles. Use a freshly published package in a trusted directory with its own runtime. A source checkout alone reports an unavailable Windows provider.
+
 ## Windows desktop
 
 Use Windows x64, the .NET 10 SDK with Windows Desktop support and a compatible Node executable. The verification scripts look for `node.exe` in `Program Files\nodejs` by default. Both build scripts accept `-NodeRuntime` with an absolute path to a different executable. The desktop still requires the .NET 10 Windows Desktop Runtime.

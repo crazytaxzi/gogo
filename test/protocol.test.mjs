@@ -97,6 +97,34 @@ test('unavailable diagnostics distinguish a stale observation from a configured 
   }
 });
 
+for (const compact of [false,true]) test('Windows inventory refusals give safe local guidance, compact='+compact,async()=>{
+  const ref = 'host.process.list';
+  for (const [code,action] of [['WINDOWS_REQUIRED',/Windows/],['WINDOWS_PROVIDER_REQUIRED',/package/i]]) {
+    const rpc = await ready(compact,async()=>{
+      throw Object.assign(new Error('C:\private\provider.exe'),{code,stack:'secret stack'});
+    });
+    const args = {ref,maxResponseBytes:1024};
+    const request = compact ? call('define',{...args,mode:'read'}) : call('read',args);
+    for (const message of [request,modern('tools/call',request.params)]) {
+      const response = await rpc(message);
+      const {result} = response;
+      assert.equal(result.isError,true);
+      const details = result.structuredContent;
+      assert.equal(details.code,code);
+      assert.equal(details.reason,code);
+      assert.equal(details.machine,'Atlas-7');
+      assert.equal(details.ref,ref);
+      assert.equal(details.freshness.status,'fresh');
+      assert.equal(details.freshness.ageMs,0);
+      assert.ok(Number.isFinite(Date.parse(details.freshness.observedAt)));
+      assert.match(details.nextAction,action);
+      assert.deepEqual(JSON.parse(result.content[0].text),details);
+      assert.doesNotMatch(JSON.stringify(result.content),/private|secret|provider\.exe|stack/i);
+      assert.ok(wireBytes(response)<=1024);
+    }
+  }
+});
+
 test('byte budget includes the request ID, escaping and final newline', async () => {
   let payload = '雪🌍"\\\n';
   let count = 0;

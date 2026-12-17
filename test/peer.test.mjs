@@ -310,6 +310,10 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   const {a,b,stateDir}=pair(t)
   const previousRegistry=['system.info','file.inspect','file.read','file.hash','directory.list','file.search',
     'file.stage','file.apply','file.rollback','file.recover','file.discard']
+  const inventory=['drive.list','process.list','service.list','event.system','event.application']
+  const nativeReads=['network.list','media.jpeg','media.wav']
+  const binaryStage='file.stage_binary'
+  const laterHandlers=['git.head','log.read','drive.inspect','file.find','media.inspect',...inventory,...nativeReads,binaryStage]
   const releasedRevisions={
     'catalog.create':'fab16c063bc4c35a7ef11d4e11ac905ebfc3a204ab270832a114c9d452d57236',
     'catalog.edit':'4c64f510b1472c003cd2fcd91c0a103b76dca05f9b823b5ea1a628b77836b276'
@@ -322,8 +326,10 @@ test('published catalog seeds and owner collisions converge with a fresh native 
   const upgradedDir=join(stateDir,'..','game')
   const ledger=join(upgradedDir,'catalog.sqlite')
   const fixture=new DatabaseSync(ledger)
-  try { fixture.exec("DELETE FROM changes WHERE tool IN ('catalog.create','catalog.edit','git.head','log.read')") }
-  finally { fixture.close() }
+  try {
+    const remove=fixture.prepare('DELETE FROM changes WHERE tool=?')
+    for (const id of [...Object.keys(releasedRevisions),...laterHandlers]) remove.run(id)
+  } finally { fixture.close() }
   const old=new Catalog(ledger,'Atlas-7',[...new Set(current.map(row=>row.handler))])
   let preserved,deleted
   try {
@@ -341,6 +347,13 @@ test('published catalog seeds and owner collisions converge with a fresh native 
 
   const upgraded=createApp({machine:'Atlas-7',peerMachine:'Borealis_2',stateDir:upgradedDir,startJobs:false})
   try {
+    // Check the upgrade itself before a fresh peer can supply missing seeds.
+    const seeded=await list(upgraded)
+    for (const id of [...inventory,...nativeReads,binaryStage]) {
+      const row=seeded.find(row=>row.id===id)
+      assert.equal(row?.handler,id)
+      assert.equal(row.revision,current.find(row=>row.id===id).revision)
+    }
     const pair=connect(upgraded,b)
     await eventually(()=>pair.first.status().synced && pair.second.status().synced)
     for (const app of [upgraded,b]) {
@@ -348,9 +361,11 @@ test('published catalog seeds and owner collisions converge with a fresh native 
         const tool=await app.dispatch('capabilities.describe',{ref:'host.'+id})
         const schema=tool.inputSchema.oneOf?.[0]??tool.inputSchema
         assert.equal(tool.revision,revision)
-        assert.ok(schema.properties.handler.enum.includes('git.head'))
-        assert.ok(schema.properties.handler.enum.includes('log.read'))
+        for (const handler of laterHandlers) assert.ok(schema.properties.handler.enum.includes(handler),handler)
       }
+      const binary=await app.dispatch('capabilities.describe',{ref:'host.'+binaryStage})
+      assert.equal(binary.handler,binaryStage)
+      assert.equal(binary.readOnly,false)
       const rows=await list(app)
       assert.equal(rows.find(row=>row.id==='git.head').conflict,true)
       assert.equal(rows.find(row=>row.id==='log.read').enabled,false)

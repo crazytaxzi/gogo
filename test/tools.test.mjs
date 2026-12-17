@@ -267,3 +267,269 @@ test('recovery refuses late concurrent creator and corrupted original',async t=>
   await assert.rejects(call('file.recover',{path,stageId}),{code:'HASH_MISMATCH'})
   assert.equal(fs.existsSync(path),false)
 })
+
+import childProcess from 'node:child_process'
+import os from 'node:os'
+import { pathToFileURL } from 'node:url'
+
+const eventIds=['event.system','event.application']
+const eventRow={recordId:'9223372036854775807',eventId:65535,level:null,
+  timeUtc:'2024-02-29T23:59:59.999Z',provider:'Fixture'}
+const inventoryIds=['drive.list','process.list','service.list',...eventIds]
+test('inventory has closed read schemas and validates before checking provider availability',async t=>{
+  t.mock.method(os,'platform',()=> 'linux')
+  for (const id of inventoryIds) {
+    const entry=tools.find(tool=>tool.id===id)
+    assert.equal(entry?.readOnly,true)
+    assert.equal(entry.unavailable(),'WINDOWS_REQUIRED')
+    assert.deepEqual(entry.inputSchema.properties,{
+      offset:{type:'integer',minimum:0,maximum:1000000,default:0},
+      limit:{type:'integer',minimum:1,maximum:100,default:25}
+    })
+    for (const bad of [{command:'x'},{path:'x'},{limit:0},{limit:101},{limit:'1'},
+      {offset:-1},{offset:1000001},{offset:0.5}])
+      await assert.rejects(entry.invoke(bad),{code:'INVALID_INPUT'})
+    await assert.rejects(entry.invoke({offset:1000000,limit:100}),{code:'WINDOWS_REQUIRED'})
+  }
+})
+
+// Test the package path checks against real disposable files. Never execute a provider.
+const inventoryDependencies=['Sentionce.Service.dll','Sentionce.Service.deps.json',
+  'Sentionce.Service.runtimeconfig.json','System.Diagnostics.EventLog.dll',
+  'System.ServiceProcess.ServiceController.dll']
+async function inventoryFixture(t) {
+  const {root}=await fixture(t)
+  const src=join(root,'src'), runtime=join(root,'runtime')
+  const provider=join(root,'Sentionce.Service.exe'), node=join(runtime,'node.exe')
+  await mkdir(src)
+  await mkdir(runtime)
+  await writeFile(node,'fixture')
+  await writeFile(provider,'fixture')
+  for (const dependency of inventoryDependencies) await writeFile(join(root,dependency),'fixture')
+  const module=join(src,'tools.mjs')
+  await fs.promises.copyFile(new URL('../src/tools.mjs',import.meta.url),module)
+  const {tools}=await import(pathToFileURL(module))
+  const get=id=>tools.find(tool=>tool.id===id)
+  t.mock.method(os,'platform',()=> 'win32')
+  t.mock.property(process,'execPath',node)
+  const calls=[]
+  const reply={body:{items:[],more:false},error:null}
+  t.mock.method(childProcess,'execFile',(file,args,options,callback)=>{
+    calls.push({file,args,options,callback})
+    if (reply.pending) return
+    const bytes=reply.bytes??Buffer.from(JSON.stringify(reply.body))
+    queueMicrotask(()=>callback(reply.error,bytes,Buffer.from('private stderr')))
+  })
+  return {get,root,runtime,node,provider,calls,reply}
+}
+
+test('inventory rejects missing, misplaced, linked and redirected provider paths on every call',async t=>{
+  const {get,root,node,runtime,provider,calls}=await inventoryFixture(t)
+  const entry=get('drive.list')
+  async function unavailable() {
+    assert.equal(entry.unavailable(),'WINDOWS_PROVIDER_REQUIRED')
+    await assert.rejects(entry.invoke({}),{code:'WINDOWS_PROVIDER_REQUIRED'})
+    assert.equal(calls.length,0)
+  }
+  assert.equal(entry.unavailable(),undefined)
+  process.execPath=join(root,'node.exe')
+  await writeFile(process.execPath,'fixture')
+  await unavailable()
+  process.execPath=node
+  await rm(provider)
+  await unavailable()
+  await fs.promises.link(node,provider)
+  await unavailable()
+  await rm(provider)
+  await writeFile(provider,'fixture')
+  assert.equal(entry.unavailable(),undefined)
+  await fs.promises.rename(runtime,runtime+'-other')
+  await symlink(runtime+'-other',runtime,'junction')
+  await unavailable()
+})
+
+test('all inventory handlers require a complete nonempty package before spawning',async t=>{
+  const {get,root,calls,node,provider}=await inventoryFixture(t)
+  const other=join(root,'other')
+  await writeFile(other,'fixture')
+  for (const file of [...inventoryDependencies.map(name=>join(root,name)),node,provider,join(root,'src','tools.mjs')]) {
+    const saved=await readFile(file)
+    await rm(file)
+    for (const id of inventoryIds) {
+      assert.equal(get(id).unavailable(),'WINDOWS_PROVIDER_REQUIRED',file)
+      await assert.rejects(get(id).invoke({}),{code:'WINDOWS_PROVIDER_REQUIRED'})
+    }
+    await writeFile(file,'')
+    assert.equal(get('drive.list').unavailable(),'WINDOWS_PROVIDER_REQUIRED',file)
+    await rm(file)
+    await fs.promises.link(other,file)
+    assert.equal(get('process.list').unavailable(),'WINDOWS_PROVIDER_REQUIRED',file)
+    await rm(file)
+    await writeFile(file,saved)
+    assert.equal(get('service.list').unavailable(),undefined,file)
+  }
+  assert.equal(calls.length,0)
+})
+
+test('inventory uses only fixed package, argv and environment and validates each row type',async t=>{
+  const {get,root,provider,calls,reply}=await inventoryFixture(t)
+  const rows=[{root:'C:\\',type:'Fixed'},{pid:0,name:'Idle'},{name:'月',status:'StartPending'},eventRow,eventRow]
+  for (const [i,id] of inventoryIds.entries()) {
+    const items=[rows[i]]
+    reply.body={items,more:false}
+    assert.deepEqual(await get(id).invoke({}),{items,nextOffset:null})
+    const {file,args,options}=calls[i]
+    assert.equal(file,provider)
+    assert.deepEqual(args,['--inventory',id,'0','25'])
+    assert.equal(options.cwd,root)
+    assert.deepEqual(options.env,{})
+    assert.equal(options.shell,false)
+    assert.equal(options.windowsHide,true)
+    assert.equal(options.killSignal,'SIGKILL')
+    assert.ok(options.timeout>0 && options.timeout<=6000)
+    assert.ok(options.maxBuffer>0 && options.maxBuffer<=512*1024)
+  }
+})
+
+test('inventory pages keep the largest fitting prefix and resume at the first omitted row',async t=>{
+  const {get,calls,reply}=await inventoryFixture(t)
+  const entry=get('process.list')
+  const items=[1,2,3].map(pid=>({pid,name:'sample'}))
+  reply.body={items,more:false}
+  assert.deepEqual(await entry.invoke({offset:8,limit:3},{fitsResponse:p=>p.items.length<=2}),
+    {items:items.slice(0,2),nextOffset:10})
+  assert.deepEqual(calls[0].args,['--inventory','process.list','8','3'])
+  reply.body.more=true
+  assert.deepEqual(await entry.invoke({offset:8,limit:3}),{items,nextOffset:11})
+  await assert.rejects(entry.invoke({},{fitsResponse:()=>false}),{code:'RESULT_TOO_LARGE'})
+  reply.body={items:[],more:false}
+  assert.deepEqual(await entry.invoke({}),{items:[],nextOffset:null})
+  await assert.rejects(entry.invoke({},{fitsResponse:()=>false}),{code:'RESULT_TOO_LARGE'})
+})
+
+test('inventory refuses malformed UTF-8, unexpected data and unsafe row values without leaking details',async t=>{
+  const {get,reply}=await inventoryFixture(t)
+  const invalid={code:'INVENTORY_INVALID_RESPONSE',message:'INVENTORY_INVALID_RESPONSE'}
+  const row={pid:1,name:'sample'}
+  for (const body of [null,{},[],{items:[],more:true},{items:[],more:'false'},
+    {items:[],more:false,private:true},{error:'ACCESS_DENIED',secret:'private'},
+    {error:'private'},{items:[row,row],more:false}]) {
+    reply.body=body
+    await assert.rejects(get('process.list').invoke({limit:1}),invalid)
+  }
+  for (const [id,rows] of [
+    ['drive.list',[{root:'C:\\private',type:'Fixed'},{root:'D:\\',type:'private'}]],
+    ['service.list',[{name:'private',status:'bad'},{name:1,status:'Stopped'},{name:' \u0085',status:'Running'}]],
+    ['process.list',[null,[],{...row,pid:-1},{...row,pid:1.2},{...row,name:'C:\\private'},
+      {...row,name:''},{...row,name:'  '},{...row,name:'\ud800'},{...row,args:'private'}]]
+  ]) for (const item of rows) {
+    reply.body={items:[item],more:false}
+    await assert.rejects(get(id).invoke({}),invalid)
+  }
+  for (const bytes of [Buffer.from('{private'),Buffer.from('{"items":[{"pid":0,"name":"\xff"}],"more":false}','latin1')]) {
+    reply.bytes=bytes
+    await assert.rejects(get('process.list').invoke({}),invalid)
+  }
+})
+
+test('inventory restricts failures to stable codes and bounds concurrent children across handlers',async t=>{
+  const {get,calls,reply}=await inventoryFixture(t)
+  const request=id=>get(id).invoke({})
+  for (const code of ['ACCESS_DENIED','INVENTORY_FAILED']) {
+    reply.body={error:code}
+    await assert.rejects(request('process.list'),{code,message:code})
+  }
+  reply.body={items:[],more:false}
+  for (const [fields,code] of [[{code:'ENOENT'},'WINDOWS_PROVIDER_REQUIRED'],[{code:'EACCES'},'ACCESS_DENIED'],
+    [{code:1},'INVENTORY_FAILED'],[{killed:true},'INVENTORY_TIMEOUT'],
+    [{code:'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'},'INVENTORY_INVALID_RESPONSE']]) {
+    reply.error=Object.assign(new Error('private'),fields)
+    await assert.rejects(request('drive.list'),{code,message:code})
+  }
+  reply.pending=true
+  const pending=[request('drive.list'),request('service.list')]
+  const count=calls.length
+  await assert.rejects(request('process.list'),{code:'INVENTORY_BUSY'})
+  assert.equal(calls.length,count)
+  for (const {callback} of calls.slice(-2)) callback(null,Buffer.from(JSON.stringify(reply.body)))
+  await Promise.all(pending)
+  reply.pending=false
+  reply.error=null
+  assert.deepEqual(await request('process.list'),{items:[],nextOffset:null})
+})
+
+test('event history restricts sources and preserves exact IDs across response and window boundaries',async t=>{
+  const {get,calls,reply}=await inventoryFixture(t)
+  const items=[eventRow,
+    {...eventRow,recordId:'9223372036854775806',level:255,provider:'🌍'.repeat(128)},
+    {...eventRow,recordId:'1',level:0,eventId:0,provider:'月'}]
+  const first={items:items.slice(0,2),nextOffset:999}
+  const size=page=>Buffer.byteLength(JSON.stringify(page))
+  for (const id of eventIds) {
+    const entry=get(id)
+    const prior=calls.length
+    for (const bad of [{log:'Security'},{query:'*'},{channel:'System'},{machine:'remote'},{message:true}])
+      await assert.rejects(entry.invoke(bad),{code:'INVALID_INPUT'})
+    assert.equal(calls.length,prior)
+    reply.body={items,more:false}
+    assert.deepEqual(await entry.invoke({offset:997,limit:3},{fitsResponse:p=>size(p)<=size(first)}),first)
+    assert.deepEqual(calls.at(-1).args,['--inventory',id,'997','3'])
+    assert.deepEqual(await entry.invoke({offset:997}),{items,nextOffset:null})
+    await assert.rejects(entry.invoke({},{fitsResponse:()=>false}),{code:'RESULT_TOO_LARGE'})
+    reply.body={items:items.slice(2),more:false}
+    assert.deepEqual(await entry.invoke({offset:999}),{items:items.slice(2),nextOffset:null})
+    reply.body={items:items.slice(0,2),more:true}
+    assert.deepEqual(await entry.invoke({offset:997,limit:2}),first)
+    reply.body={items:[],more:false}
+    for (const offset of [0,1000,1000000])
+      assert.deepEqual(await entry.invoke({offset}),{items:[],nextOffset:null})
+  }
+})
+
+test('event history rejects private fields and malformed metadata before response sizing',async t=>{
+  const {get,reply}=await inventoryFixture(t)
+  const invalid={code:'INVENTORY_INVALID_RESPONSE',message:'INVENTORY_INVALID_RESPONSE'}
+  const badFields={
+    recordId:[0,1,null,'','0','-1','+1','01','1.0','1e3','1\n','9223372036854775808','10000000000000000000'],
+    eventId:[-1,65536,0.5,null,'0'],level:[-1,256,1.5,'1',true],
+    timeUtc:[0,null,'0000-01-01T00:00:00.000Z','2023-02-29T00:00:00.000Z','2024-01-01T24:00:00.000Z',
+      '2024-01-01T00:00:00Z','2024-01-01T00:00:00.001+00:00','2024-01-01T00:00:00.001z','x'.repeat(24)],
+    provider:[null,1,'',' \u00a0\u3000','\ufeff',' \ufeff\u3000','a\0b','a\nb','x\u007f','a\u009f','\ud800','x'+'🌍'.repeat(128)]
+  }
+  const row={...eventRow,recordId:'20'}
+  const malformed=[null,[],{},...['message','payload','machine','sid','user','properties'].map(key=>({...row,[key]:'private'}))]
+  for (const [field,values] of Object.entries(badFields)) {
+    for (const value of values) malformed.push({...row,[field]:value})
+    malformed.push({...row,[field]:undefined,other:'private'})
+  }
+  for (const id of eventIds) {
+    const entry=get(id)
+    for (const bad of malformed) {
+      reply.body={items:[eventRow,bad],more:false}
+      await assert.rejects(entry.invoke({},{fitsResponse:()=>assert.fail('unchecked row')}),invalid)
+    }
+    for (const code of ['ACCESS_DENIED','INVENTORY_FAILED']) {
+      reply.body={error:code}
+      await assert.rejects(entry.invoke({}),{code,message:code})
+      reply.body={error:code,message:'private'}
+      await assert.rejects(entry.invoke({}),invalid)
+    }
+    reply.body={items:[row],more:false,private:'message'}
+    await assert.rejects(entry.invoke({}),invalid)
+  }
+})
+
+test('event history refuses duplicate or ascending IDs, oversized pages and impossible continuations',async t=>{
+  const {get,reply}=await inventoryFixture(t)
+  const older={...eventRow,recordId:'9223372036854775806'}
+  for (const id of eventIds) {
+    for (const [offset,items,more,limit=25] of [
+      [0,[older,eventRow],false],[0,[eventRow,eventRow],false],[0,[eventRow,older],false,1],
+      [0,[],true],[999,[eventRow,older],false],[999,[eventRow],true],[1000,[older],false],
+      [1000,[],true],[1000000,[older],false]
+    ]) {
+      reply.body={items,more}
+      await assert.rejects(get(id).invoke({offset,limit}),{code:'INVENTORY_INVALID_RESPONSE'})
+    }
+  }
+})

@@ -1,11 +1,12 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, linkSync, chmodSync, statSync, renameSync, copyFileSync, existsSync, readdirSync } from 'node:fs'
+import fs, { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, linkSync, chmodSync, statSync, renameSync, copyFileSync, existsSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { spawnSync, execFile } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { createApp } from '../src/app.mjs'
+import { tools } from '../src/tools.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { Catalog } from '../src/catalog.mjs'
 import { Incidents } from '../src/incidents.mjs'
@@ -32,7 +33,105 @@ const read = (dispatch, id, args = {}) => dispatch('capabilities.read', {ref:'ho
 const run = (dispatch, id, args, operationId, target='Atlas-7') =>
   dispatch('capabilities.run', {ref:'host.'+id, args, operationId, target})
 const describe = (dispatch,id) => dispatch('capabilities.describe',{ref:'host.'+id})
+test('busy file before staging is a durable refusal and leaves a fresh request eligible',async t=>{
+  const {stateDir,open,restart}=fixture(t)
+  const path=join(stateDir,'fixture.txt')
+  writeFileSync(path,'before')
+  let dispatch=open()
+  const expectedSha256=(await read(dispatch,'file.hash',{path})).sha256
+  const args={path,expectedSha256,content:'after'}
+  const stage=id=>run(dispatch,'file.stage',args,id)
+  const original=fs.openSync
+  const locked=t.mock.method(fs,'openSync',function(name,...rest) {
+    if (name===path) throw Object.assign(new Error('locked'),{code:'EBUSY'})
+    return original.call(this,name,...rest)
+  })
+  try { await assert.rejects(stage('blocked'),{code:'EBUSY'}) }
+  finally { locked.mock.restore() }
+  dispatch=restart()
+  await assert.rejects(stage('blocked'),{code:'EBUSY'})
+  assert.equal((await read(dispatch,'operation.status',{operationId:'blocked'})).declined,'EBUSY')
+  assert.deepEqual(readdirSync(stateDir).filter(name=>name.startsWith('.twin-')),[])
+  const {stageId}=await stage('fresh')
+  await run(dispatch,'file.discard',{path,stageId},'cleanup')
+  assert.equal(readFileSync(path,'utf8'),'before')
+})
+
+test('busy error after creating the stage cannot finalize a preflight refusal',async t=>{
+  const {stateDir,open}=fixture(t)
+  const path=join(stateDir,'fixture.txt')
+  writeFileSync(path,'before')
+  const dispatch=open()
+  const expectedSha256=(await read(dispatch,'file.hash',{path})).sha256
+  const args={path,expectedSha256,content:'after'}
+  const original=fs.mkdirSync
+  let created=false
+  const fault=t.mock.method(fs,'mkdirSync',function(name,...rest) {
+    const result=original.call(this,name,...rest)
+    if (String(name).includes('.twin-')) {
+      created=true
+      throw Object.assign(new Error('busy after effect'),{code:'EBUSY'})
+    }
+    return result
+  })
+  try { await assert.rejects(run(dispatch,'file.stage',args,'partial'),{code:'OPERATION_UNKNOWN'}) }
+  finally { fault.mock.restore() }
+  assert.equal(created,true)
+  assert.equal(readdirSync(stateDir).filter(name=>name.startsWith('.twin-')).length,1)
+  assert.equal(readFileSync(path,'utf8'),'before')
+})
+
 const definition = {id:'custom.info', handler:'system.info', title:'Inspect', description:'Inspect local system'}
+
+for (const compact of [false,true]) test('handler readiness precedes ranked search limits, compact='+compact,async t=>{
+  const {stateDir,open}=fixture(t)
+  const dispatch=open('Atlas-7',compact)
+  const call=(mode,id,args)=>dispatch(compact?'capabilities.define':'capabilities.'+mode,
+    {ref:'host.'+id,...compact && {mode},...args && {args}})
+  const search=async(offset=0)=>(await dispatch('capabilities.search',{query:'readinessprobe',limit:2,offset}))
+    .matches.map(match=>match.ref)
+  const tool=tools.find(tool=>tool.id==='system.info')
+  const handlers=(await call('read','catalog.list',{limit:50})).items.map(row=>row.handler)
+  const catalog=new Catalog(join(stateDir,'catalog.sqlite'),'Atlas-7',handlers)
+  const peer=new Catalog(':memory:','Borealis_2',handlers)
+  try {
+    const alias={...definition,title:'readinessprobe',inputSchema:tool.inputSchema}
+    for (let i=0;i<101;i++) catalog.put({...alias,id:'probe.a'+i})
+    for (const id of ['probe.z1','probe.z2']) catalog.put({...alias,id,handler:'file.hash',
+      inputSchema:catalog.get('file.hash').inputSchema})
+    const disabled=catalog.put({...alias,id:'probe.disabled'})
+    catalog.setEnabled(disabled.id,false,disabled.revision)
+    catalog.put({...alias,id:'probe.conflict'})
+    peer.put({...alias,id:'probe.conflict',description:'Independent definition'})
+    catalog.merge(peer.exportChanges())
+    const before=catalog.exportChanges()
+    const native=await call('describe',tool.id)
+    const owner=await call('describe','probe.a0')
+    const ranked=['host.probe.a0','host.probe.a1']
+    assert.deepEqual(await search(),ranked)
+    let reason='WINDOWS_REQUIRED'
+    tool.unavailable=()=>reason
+    t.mock.method(tool,'invoke',async()=>{ throw Object.assign(new Error(reason),{code:reason}) })
+    assert.deepEqual(await search(),['host.probe.z1','host.probe.z2'])
+    assert.deepEqual(await search(1),['host.probe.z2'])
+    assert.deepEqual(await call('describe',tool.id),{...native,available:false,reason})
+    reason='WINDOWS_PROVIDER_REQUIRED'
+    assert.deepEqual(await call('describe','probe.a0'),{...owner,available:false,reason})
+    await assert.rejects(call('read','probe.a0'),{code:reason})
+    for (const mode of ['describe','read']) {
+      await assert.rejects(call(mode,disabled.id),{code:'TOOL_DISABLED'})
+      await assert.rejects(call(mode,'probe.conflict'),{code:'CONFLICT'})
+    }
+    assert.deepEqual(catalog.exportChanges(),before)
+    reason=undefined
+    assert.deepEqual(await search(),ranked)
+    assert.deepEqual(await call('describe','probe.a0'),owner)
+  } finally {
+    delete tool.unavailable
+    peer.close()
+    catalog.close()
+  }
+})
 
 for (const compact of [false,true]) test('desktop availability stays local and fresh, compact='+compact, async t => {
   const {stateDir}=fixture(t)

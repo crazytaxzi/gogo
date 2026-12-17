@@ -85,6 +85,8 @@ function toolResult(value, isError = false) {
 const implementation = value => record(value) && nonempty(value.name) && nonempty(value.version);
 const fitsFrame = (response,bytes) => Buffer.byteLength(JSON.stringify(response),'utf8') + 1 <= bytes;
 const localNextActions = {
+  WINDOWS_REQUIRED:'Run this capability locally on Windows.',
+  WINDOWS_PROVIDER_REQUIRED:'Use the complete Windows service package with its bundled runtime.',
   TOOL_NOT_FOUND:'Search for a ready capability on this installation or inspect its catalog.',
   TOOL_DISABLED:'Inspect the catalog entry and enable it if it is needed.',
   CONFLICT:'Refresh the capability description and inspect the conflicting state before retrying.'

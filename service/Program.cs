@@ -103,6 +103,7 @@ sealed class TwinService : ServiceBase
     {
         try
         {
+            if (args is ["--inventory", ..]) return WindowsInventory.Run(args);
             if (args.Length == 3 && args[0] is "--session-agent" or "--session-monitor" or "--session-presence")
             {
                 if (!Regex.IsMatch(args[1], @"\A[A-Za-z0-9_-]{1,100}\z") ||

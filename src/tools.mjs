@@ -1,7 +1,9 @@
 import fs from 'node:fs'
-import * as os from 'node:os'
+import os from 'node:os'
+import childProcess from 'node:child_process'
 import { dirname, join, normalize, parse, relative, sep, isAbsolute } from 'node:path'
 import { createHash, randomBytes } from 'node:crypto'
+import { crc32 } from 'node:zlib'
 
 const maxEdit = 1024 * 1024
 const digest = data => createHash('sha256').update(data).digest('hex')
@@ -13,7 +15,7 @@ export class FileGuardRefusal extends Error {
   constructor(code) { super(code); this.code=code }
 }
 const guardCodes=new Set(['INVALID_INPUT','UNSAFE_PATH','NOT_FILE','FILE_TOO_LARGE','HASH_MISMATCH',
-  'NO_CHANGE','INVALID_UTF8','UNSAFE_STAGE','UNSAFE_TARGET','EEXIST','ENOENT','ENOTDIR','EACCES','EPERM'])
+  'NO_CHANGE','INVALID_UTF8','UNSAFE_STAGE','UNSAFE_TARGET','EEXIST','ENOENT','ENOTDIR','EACCES','EPERM','EBUSY'])
 
 const string = (maxLength, minLength=1) => ({type:'string',minLength,maxLength})
 const integer = (maximum,minimum=1) => ({type:'integer',minimum,maximum})
@@ -68,7 +70,7 @@ function tool(id,title,description,properties,required,action,readOnly=true) {
       validate(args,inputSchema,id==='file.discard' || id==='file.recover')
       if (readOnly) return action(args,context)
       // Write handlers prepare synchronously and return the first mutating step.
-      perform=(id==='file.stage' || id==='file.recover')?action(args,context?.nonce):action(args)
+      perform=['file.stage','file.stage_binary','file.recover'].includes(id)?action(args,context?.nonce):action(args)
       return perform()
     } catch (err) {
       const code=/^[A-Z][A-Z0-9_]*$/.test(err?.code) ? err.code : 'IO_ERROR'
@@ -160,6 +162,88 @@ function packedBranch(text,ref) {
     }
   }
   return commit
+}
+
+function findFile({path,query,maxBytes=16384,limit=50,cursor},{fitsResponse}={}) {
+  return file(path,fd=>{
+    // Reuse the descriptor and path identity checks used for paged logs.
+    function snapshotVersion() {
+      try { return currentLog(path,fd) }
+      catch (error) {
+        if (error.code==='LOG_CHANGED') fail('FILE_CHANGED')
+        throw error
+      }
+    }
+    const {version,size}=snapshotVersion()
+    const needle=Buffer.from(query)
+    const end=Math.max(0,size-needle.length+1)
+    const token=(stamp,offset)=>stamp+':'+digest(JSON.stringify(['file.find',path,query,stamp,offset]))+':'+offset
+    let start=0
+    if (cursor!==undefined) {
+      const match=/^([a-f0-9]{64}):[a-f0-9]{64}:([1-9][0-9]{0,15})$/.exec(cursor)
+      if (!match || token(match[1],Number(match[2]))!==cursor) fail('INVALID_FIND_CURSOR')
+      if (match[1]!==version) fail('FILE_CHANGED')
+      start=Number(match[2])
+      if (start>=end) fail('INVALID_FIND_CURSOR')
+    }
+
+    // Only the suffix needed to finish the last candidate can cross the window.
+    const count=Math.min(maxBytes,end-start)
+    const length=count?count+needle.length-1:0
+    const chunk=bytes(fd,start,length)
+    if (chunk.length!==length || snapshotVersion().version!==version) fail('FILE_CHANGED')
+    const matches=[]
+    for (let i=chunk.indexOf(needle);i>=0;i=chunk.indexOf(needle,i+1)) {
+      matches.push(start+i)
+      if (matches.length>limit) break
+    }
+
+    // Resume at the first omitted match, or after all examined start positions.
+    function page(n) {
+      const offset=matches[n]??(start+count)
+      const eof=offset===end
+      return {offsets:matches.slice(0,n),nextCursor:eof?null:token(version,offset),eof}
+    }
+    const requested=Math.min(limit,matches.length)
+    const full=page(requested)
+    if (!fitsResponse || fitsResponse(full)) return full
+    let low=1,high=requested-1,best
+    while (low<=high) {
+      const n=Math.floor((low+high)/2), candidate=page(n)
+      if (fitsResponse(candidate)) {
+        best=candidate
+        low=n+1
+      } else high=n-1
+    }
+    if (!best) fail('RESULT_TOO_LARGE')
+    return best
+  })
+}
+
+const pngSignature=Buffer.from('89504e470d0a1a0a','hex')
+const pngDepths={0:[1,2,4,8,16],2:[8,16],3:[1,2,4,8],4:[8,16],6:[8,16]}
+
+function inspectMedia({path}) {
+  return file(path,fd=>{
+    const header=bytes(fd,0,33)
+    if (header.subarray(0,4).equals(pngSignature.subarray(0,4))) {
+      if (header.length<33 || !header.subarray(0,8).equals(pngSignature) ||
+          header.readUInt32BE(8)!==13 || header.toString('latin1',12,16)!=='IHDR' ||
+          crc32(header.subarray(12,29))!==header.readUInt32BE(29)) fail('INVALID_MEDIA')
+      const width=header.readUInt32BE(16), height=header.readUInt32BE(20)
+      if (!width || !height || width>0x7fffffff || height>0x7fffffff ||
+          !pngDepths[header[25]]?.includes(header[24]) ||
+          header[26]!==0 || header[27]!==0 || header[28]>1) fail('INVALID_MEDIA')
+      return {format:'png',width,height}
+    }
+    if (header.toString('latin1',0,3)==='GIF') {
+      if (header.length<13 || !['87a','89a'].includes(header.toString('latin1',3,6))) fail('INVALID_MEDIA')
+      const width=header.readUInt16LE(6), height=header.readUInt16LE(8)
+      if (!width || !height) fail('INVALID_MEDIA')
+      return {format:'gif',width,height}
+    }
+    fail('UNSUPPORTED_MEDIA')
+  })
 }
 
 function gitHead({path},{protectedPath}={}) {
@@ -398,13 +482,38 @@ function save(name,data) {
 }
 const binding=(path,oldHash,newHash,nonce)=>digest(JSON.stringify([path,oldHash,newHash,nonce]))
 const location=(path,nonce)=>join(dirname(path),'.twin-'+nonce)
-function stage({path,content,expectedSha256},nonce=random()) {
-  const candidate=Buffer.from(content)
+function stage(args,nonce=random()) {
+  const candidate=Buffer.from(args.content)
   if (candidate.length>maxEdit) fail('FILE_TOO_LARGE')
+  return prepareStage(args,nonce,candidate,digest(candidate),args.content)
+}
+
+function binaryCandidate({contentBase64,sha256}) {
+  // Node's decoder also accepts whitespace, unpadded and URL-safe encodings.
+  const candidate=Buffer.from(contentBase64,'base64')
+  if (candidate.toString('base64')!==contentBase64) fail('INVALID_INPUT')
+  if (candidate.length>maxEdit) fail('FILE_TOO_LARGE')
+  if (digest(candidate)!==sha256) fail('HASH_MISMATCH')
+  return candidate
+}
+
+function stageBinary(args,nonce=random()) {
+  const candidate=binaryCandidate(args)
+  return prepareStage(args,nonce,candidate,args.sha256)
+}
+
+function binaryStageReceipt(path,stageId,expectedSha256,sha256,bytes) {
+  const stage=verifiedStage({path,stageId})
+  if (stage.entries.length!==2 || stage.original!==expectedSha256 ||
+      stage.candidate!==sha256 || sha256===expectedSha256) fail('OPERATION_UNKNOWN')
+  return {stageId,expectedSha256,sha256,bytes}
+}
+
+function prepareStage({path,expectedSha256},nonce,candidate,sha256,text) {
   const {data}=snapshot(path,expectedSha256)
-  const sha256=digest(candidate)
   if (sha256===expectedSha256) fail('NO_CHANGE')
-  const summary=diff(decode(data),content)
+  const binary=text===undefined
+  const summary=binary?null:diff(decode(data),text)
   const folder=location(path,nonce)
   const stageId=nonce+expectedSha256+binding(path,expectedSha256,sha256,nonce)
   return ()=>{
@@ -412,11 +521,13 @@ function stage({path,content,expectedSha256},nonce=random()) {
     try {
       save(join(folder,'original'),data)
       save(join(folder,'candidate'),candidate)
+      if (binary) return binaryStageReceipt(path,stageId,expectedSha256,sha256,candidate.length)
       snapshot(join(folder,'candidate'),sha256)
       snapshot(join(folder,'original'),expectedSha256)
       return {stageId,expectedSha256,sha256,diff:summary}
     } catch (err) {
-      fs.rmSync(folder,{recursive:true,force:true})
+      // Preserve failed binary stages for review. A concurrent writer may own an entry.
+      if (!binary) fs.rmSync(folder,{recursive:true,force:true})
       throw err
     }
   }
@@ -599,9 +710,13 @@ export function filePrecondition(id,args) {
 
 export function filePostcondition({handler:id,request:{args},nonce,precondition}) {
   checkPath(args.path,id==='file.recover' || id==='file.discard')
-  if (id==='file.stage') {
-    const {path,content,expectedSha256}=args, sha256=digest(Buffer.from(content))
+  if (id==='file.stage' || id==='file.stage_binary') {
+    const {path,content,expectedSha256}=args
+    const binary=id==='file.stage_binary'
+    const candidate=binary?binaryCandidate(args):Buffer.from(content)
+    const sha256=binary?args.sha256:digest(candidate)
     const stageId=nonce+expectedSha256+binding(path,expectedSha256,sha256,nonce)
+    if (binary) return binaryStageReceipt(path,stageId,expectedSha256,sha256,candidate.length)
     const stage=verifiedStage({path,stageId})
     if (stage.candidate!==sha256) fail('OPERATION_UNKNOWN')
     return {stageId,expectedSha256,sha256,diff:diff(decode(stage.data),content)}
@@ -639,11 +754,313 @@ export function releaseRecoveryProof(intent) {
   } catch { /* Leave unverified evidence in the retained stage. */ }
 }
 
+const inventoryRoot=dirname(import.meta.dirname)
+const inventoryProvider=join(inventoryRoot,'Sentionce.Service.exe')
+const inventoryNode=join(inventoryRoot,'runtime','node.exe')
+const inventoryFiles=[inventoryProvider,inventoryNode,import.meta.filename,
+  join(inventoryRoot,'Sentionce.Service.dll'),
+  join(inventoryRoot,'Sentionce.Service.deps.json'),
+  join(inventoryRoot,'Sentionce.Service.runtimeconfig.json'),
+  join(inventoryRoot,'System.Diagnostics.EventLog.dll'),
+  join(inventoryRoot,'System.ServiceProcess.ServiceController.dll')]
+let inventoryActive=0
+
+// Discovery and execution both check the installed layout. Do not resolve a
+// provider through the request, the current directory, PATH or the environment.
+function inventoryUnavailable() {
+  if (os.platform()!=='win32') return 'WINDOWS_REQUIRED'
+  try {
+    if (import.meta.dirname!==join(inventoryRoot,'src') || process.execPath!==inventoryNode)
+      return 'WINDOWS_PROVIDER_REQUIRED'
+    // Check shared ancestors once, then require real directories and regular files.
+    checkPath(inventoryRoot,false)
+    if (!fs.lstatSync(import.meta.dirname).isDirectory() || !fs.lstatSync(dirname(inventoryNode)).isDirectory())
+      return 'WINDOWS_PROVIDER_REQUIRED'
+    for (const name of inventoryFiles) {
+      const stat=fs.lstatSync(name)
+      if (!stat.isFile() || !stat.size || stat.nlink!==1 || relative(name,fs.realpathSync.native(name))!=='')
+        return 'WINDOWS_PROVIDER_REQUIRED'
+    }
+  } catch { return 'WINDOWS_PROVIDER_REQUIRED' }
+}
+
+async function inventoryBytes(id,offset,limit) {
+  const reason=inventoryUnavailable()
+  if (reason) fail(reason)
+  if (inventoryActive>=2) fail('INVENTORY_BUSY')
+  inventoryActive++
+  try {
+    return await new Promise((resolve,reject)=>{
+      childProcess.execFile(inventoryProvider,['--inventory',id,String(offset),String(limit)],{
+        cwd:inventoryRoot,env:{},shell:false,windowsHide:true,encoding:'buffer',
+        timeout:6000,killSignal:'SIGKILL',maxBuffer:512*1024
+      },(error,stdout)=>error?reject(error):resolve(stdout))
+    })
+  } catch (error) {
+    if (error.code==='ENOENT') fail('WINDOWS_PROVIDER_REQUIRED')
+    if (error.code==='EPERM' || error.code==='EACCES') fail('ACCESS_DENIED')
+    if (error.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER') fail('INVENTORY_INVALID_RESPONSE')
+    if (error.killed) fail('INVENTORY_TIMEOUT')
+    fail('INVENTORY_FAILED')
+  } finally { inventoryActive-- }
+}
+
+function inventoryRow(id,row) {
+  if (!row || typeof row!=='object' || Object.keys(row).length!==2) return false
+  if (id==='drive.list') return typeof row.root==='string' && /^[A-Z]:\\$/i.test(row.root) &&
+    ['Fixed','Removable','CDRom','Ram'].includes(row.type)
+  if (typeof row.name!=='string' || !/\P{White_Space}/u.test(row.name) || !row.name.isWellFormed() ||
+      /[\x00-\x1f/\\]/.test(row.name)) return false
+  if (id==='process.list') return Number.isInteger(row.pid) && row.pid>=0 && row.pid<=0x7fffffff
+  return id==='service.list' && ['Stopped','StartPending','StopPending','Running',
+    'ContinuePending','PausePending','Paused'].includes(row.status)
+}
+
+function validEventPage(items,offset,more) {
+  const remaining=Math.max(0,1000-offset)
+  if (items.length>remaining || (more && items.length===remaining)) return false
+  // Exclusive upper bound also keeps consecutive Int64 IDs distinct above 2^53.
+  let previous=1n<<63n
+  for (const row of items) {
+    if (!row || typeof row!=='object' || Object.keys(row).length!==5) return false
+    const {recordId,eventId,level,timeUtc,provider}=row
+    if (typeof recordId!=='string' || !/^[1-9][0-9]{0,18}$/.test(recordId)) return false
+    const current=BigInt(recordId)
+    if (current>=previous) return false
+    previous=current
+    if (!Number.isInteger(eventId) || eventId<0 || eventId>65535 ||
+        (level!==null && (!Number.isInteger(level) || level<0 || level>255))) return false
+    // Round-trip to reject non-UTC formats as well as normalized dates like February 30.
+    if (typeof timeUtc!=='string' || timeUtc.length!==24 || timeUtc.startsWith('0000') ||
+        !Number.isFinite(Date.parse(timeUtc)) || new Date(timeUtc).toISOString()!==timeUtc) return false
+    if (typeof provider!=='string' || provider.length>256 || !provider.isWellFormed() ||
+        !/[^\p{White_Space}\ufeff]/u.test(provider) || /\p{Cc}/u.test(provider)) return false
+  }
+  return true
+}
+
+async function inventory(id,{offset=0,limit=25},{fitsResponse}={}) {
+  const bytes=await inventoryBytes(id,offset,limit)
+  let data
+  try { data=JSON.parse(decode(bytes)) }
+  catch { fail('INVENTORY_INVALID_RESPONSE') }
+  if (!data || typeof data!=='object') fail('INVENTORY_INVALID_RESPONSE')
+  if (Object.keys(data).length===1 && ['ACCESS_DENIED','INVENTORY_FAILED'].includes(data.error))
+    fail(data.error)
+  const {items,more}=data
+  if (Object.keys(data).length!==2 || !Array.isArray(items) || items.length>limit ||
+      typeof more!=='boolean' || (more && !items.length)) fail('INVENTORY_INVALID_RESPONSE')
+  const events=id==='event.system' || id==='event.application'
+  if (events ? !validEventPage(items,offset,more) : !items.every(row=>inventoryRow(id,row)))
+    fail('INVENTORY_INVALID_RESPONSE')
+  return boundedInventoryPage(items,offset,more,fitsResponse)
+}
+
+function boundedInventoryPage(items,offset,more,fitsResponse) {
+  // Once the full page is too large, every shorter page has a numeric continuation.
+  const full={items,nextOffset:more?offset+items.length:null}
+  if (!fitsResponse || fitsResponse(full)) return full
+  let low=1,high=items.length-1,best
+  while (low<=high) {
+    const count=Math.floor((low+high)/2)
+    const page={items:items.slice(0,count),nextOffset:offset+count}
+    if (fitsResponse(page)) {
+      best=page
+      low=count+1
+    } else high=count-1
+  }
+  if (!best) fail('RESULT_TOO_LARGE')
+  return best
+}
+
+function inventoryTool(id,title,fields) {
+  const properties={offset:{...integer(1000000,0),default:0},limit:{...limit,default:25}}
+  const description='List '+fields+' from a fresh local snapshot. Continue with nextOffset until null.'
+  return {...tool(id,title,description,properties,[],(args,context)=>inventory(id,args,context)),
+    unavailable:inventoryUnavailable}
+}
+
+function compareOrdinal(left,right) {
+  if (left<right) return -1
+  if (left>right) return 1
+  return 0
+}
+
+function listNetwork({offset=0,limit=25},{fitsResponse}={}) {
+  let interfaces
+  try { interfaces=os.networkInterfaces() }
+  catch (error) {
+    const permissionCodes=['EACCES','EPERM']
+    // Linux may surface a positive errno without its symbolic name.
+    const linuxPermissionErrno=process.platform==='linux' && error.code==='ERR_SYSTEM_ERROR' &&
+      error.syscall==='uv_interface_addresses' &&
+      [os.constants.errno.EACCES,os.constants.errno.EPERM].includes(Math.abs(error.errno))
+    if (permissionCodes.includes(error.code) || permissionCodes.includes(error.info?.code) ||
+        linuxPermissionErrno) fail('ACCESS_DENIED')
+    throw error
+  }
+  const rows=Object.entries(interfaces).flatMap(([name,addresses])=>
+    addresses.map(({address,family,internal})=>({name,address,family,internal})))
+  rows.sort((left,right)=>compareOrdinal(left.name,right.name) ||
+    compareOrdinal(left.address,right.address) || compareOrdinal(left.family,right.family) ||
+    compareOrdinal(left.internal,right.internal))
+
+  const items=rows.slice(offset,offset+limit)
+  return boundedInventoryPage(items,offset,offset+items.length<rows.length,fitsResponse)
+}
+
+function mediaSnapshot(path,fd) {
+  try { return currentLog(path,fd) }
+  catch (error) {
+    if (error.code==='LOG_CHANGED') fail('FILE_CHANGED')
+    throw error
+  }
+}
+
+function checkJpegTables(header,offset,end,marker) {
+  if (offset===end) fail('INVALID_MEDIA')
+  while (offset<end) {
+    const selector=header[offset++]
+    const type=selector>>4
+    if (type>1 || (selector&15)>3) fail('INVALID_MEDIA')
+    if (marker===0xdb) {
+      // DQT has 64 entries, each one or two bytes depending on precision.
+      offset+=type?128:64
+    } else if (marker===0xc4) {
+      // DHT lists the symbol counts for code lengths 1 through 16.
+      if (offset+16>end) fail('INVALID_MEDIA')
+      let symbols=0
+      for (let i=0;i<16;i++) symbols+=header[offset++]
+      if (!symbols || symbols>256) fail('INVALID_MEDIA')
+      offset+=symbols
+    } else {
+      // Each DAC selector has one conditioning byte.
+      offset++
+    }
+  }
+  if (offset!==end) fail('INVALID_MEDIA')
+}
+
+function jpegFrame(header,offset,length,marker) {
+  if (length<8) fail('INVALID_MEDIA')
+  const height=header.readUInt16BE(offset+3), width=header.readUInt16BE(offset+5)
+  const components=header[offset+7]
+  if (!width || !height || !components || length!==8+3*components) fail('INVALID_MEDIA')
+  const ids=new Set()
+  for (let i=offset+8;i<offset+length;i+=3) {
+    const id=header[i], h=header[i+1]>>4, v=header[i+1]&15
+    if (ids.has(id) || !h || h>4 || !v || v>4 || header[i+2]>3) fail('INVALID_MEDIA')
+    ids.add(id)
+  }
+  if (header[offset+2]!==8) fail('UNSUPPORTED_MEDIA')
+  return {format:'jpeg',width,height,progressive:marker===0xc2}
+}
+
+function inspectJpeg({path}) {
+  return file(path,fd=>{
+    const {size,version}=mediaSnapshot(path,fd)
+    const count=Math.min(size,256*1024)
+    const header=bytes(fd,0,count)
+    if (header.length!==count || mediaSnapshot(path,fd).version!==version) fail('FILE_CHANGED')
+    if (header[0]!==0xff || header[1]!==0xd8) fail('UNSUPPORTED_MEDIA')
+
+    // Walk complete marker segments only. APP/COM payloads can contain embedded JPEGs.
+    let offset=2
+    while (offset<header.length) {
+      if (header[offset++]!==0xff) fail('INVALID_MEDIA')
+      while (header[offset]===0xff) offset++
+      const marker=header[offset++]
+      if (offset+2>header.length) fail('INVALID_MEDIA')
+      const length=header.readUInt16BE(offset)
+      if (length<2 || offset+length>header.length) fail('INVALID_MEDIA')
+      if (marker>=0xc0 && marker<=0xc2) return jpegFrame(header,offset,length,marker)
+      if ([0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf,0xde,0xf7].includes(marker))
+        fail('UNSUPPORTED_MEDIA')
+      // Only tables, restart interval, application data and comments can precede the frame.
+      const application=marker>=0xe0 && marker<=0xef
+      if (marker===0xc4 || marker===0xcc || marker===0xdb)
+        checkJpegTables(header,offset+2,offset+length,marker)
+      else if (marker===0xdd) {
+        if (length!==4) fail('INVALID_MEDIA')
+      } else if (!application && marker!==0xfe) fail('INVALID_MEDIA')
+      offset+=length
+    }
+    fail('INVALID_MEDIA')
+  })
+}
+
+function wavMetadata(fd,size) {
+  const riff=bytes(fd,0,Math.min(size,12))
+  if (riff.toString('latin1',0,4)!=='RIFF') fail('UNSUPPORTED_MEDIA')
+  if (riff.length<12) fail('INVALID_MEDIA')
+  if (riff.toString('latin1',8,12)!=='WAVE') fail('UNSUPPORTED_MEDIA')
+  if (riff.readUInt32LE(4)+8!==size) fail('INVALID_MEDIA')
+
+  // Count skipped metadata against the header limit. Seek over audio samples
+  // while still checking the pad byte and any chunks following the audio.
+  let remaining=256*1024-12
+  let channels,sampleRate,bitsPerSample,blockAlign,dataBytes
+  for (let offset=12;offset<size;) {
+    if (size-offset<8 || remaining<8) fail('INVALID_MEDIA')
+    const chunk=bytes(fd,offset,8)
+    if (chunk.length!==8) fail('FILE_CHANGED')
+    const id=chunk.toString('latin1',0,4), length=chunk.readUInt32LE(4)
+    offset+=8
+    const end=offset+length, pad=length%2
+    remaining-=8+pad+(id==='data'?0:length)
+    if (end+pad>size || remaining<0) fail('INVALID_MEDIA')
+    if (pad && bytes(fd,end,1)[0]!==0) fail('INVALID_MEDIA')
+    if (id==='fmt ') {
+      if (blockAlign!==undefined || length<16) fail('INVALID_MEDIA')
+      const fmt=bytes(fd,offset,Math.min(length,18))
+      if (fmt.length!==Math.min(length,18)) fail('FILE_CHANGED')
+      if (fmt.readUInt16LE(0)!==1) fail('UNSUPPORTED_MEDIA')
+      if (length!==16 && (length!==18 || fmt.readUInt16LE(16)!==0)) fail('INVALID_MEDIA')
+      channels=fmt.readUInt16LE(2)
+      sampleRate=fmt.readUInt32LE(4)
+      const byteRate=fmt.readUInt32LE(8)
+      blockAlign=fmt.readUInt16LE(12)
+      bitsPerSample=fmt.readUInt16LE(14)
+      if (!channels || !sampleRate || !bitsPerSample) fail('INVALID_MEDIA')
+      if (![8,16,24,32].includes(bitsPerSample)) fail('UNSUPPORTED_MEDIA')
+      if (blockAlign!==channels*bitsPerSample/8 || byteRate!==sampleRate*blockAlign)
+        fail('INVALID_MEDIA')
+    } else if (id==='data') {
+      if (!blockAlign || dataBytes!==undefined || length%blockAlign) fail('INVALID_MEDIA')
+      dataBytes=length
+    }
+    offset=end+pad
+  }
+  if (dataBytes===undefined) fail('INVALID_MEDIA')
+  return {format:'wav',channels,sampleRate,bitsPerSample,dataBytes}
+}
+
+function inspectWav({path}) {
+  return file(path,fd=>{
+    const {version,size}=mediaSnapshot(path,fd)
+    try { return wavMetadata(fd,size) }
+    finally {
+      if (mediaSnapshot(path,fd).version!==version) fail('FILE_CHANGED')
+    }
+  })
+}
+
 export const tools=[
+  tool('media.wav','Inspect WAV header','Read PCM channels, sample rate, bit depth and data size without reading samples. Metadata is limited to 256 KiB.',{path},['path'],inspectWav),
+  tool('media.jpeg','Inspect JPEG header','Read dimensions and progressive status from an 8-bit JPEG frame header within 256 KiB without decoding the image.',{path},['path'],inspectJpeg),
+  tool('network.list','List network interfaces','List local interface names and addresses from a fresh snapshot. Continue with nextOffset until null.',{offset:{...integer(1000000,0),default:0},limit:{...limit,default:25}},[],listNetwork),
   tool('system.info','System information','Inspect operating system, CPU and memory.',{},[],()=>({
     platform:os.platform(),release:os.release(),arch:os.arch(),cpus:os.availableParallelism(),
     totalBytes:os.totalmem(),freeBytes:os.freemem(),uptimeSeconds:os.uptime()
   })),
+  tool('drive.inspect','Inspect drive space','Report filesystem capacity for an existing directory in decimal byte strings.',{path},['path'],({path})=>{
+    if (!fs.lstatSync(path).isDirectory()) fail('NOT_DIRECTORY')
+    const {frsize,bsize,blocks,bfree,bavail}=fs.statfsSync(path,{bigint:true})
+    // Older runtimes only expose bsize. Keep large byte counts exact on the wire.
+    const unit=frsize || bsize
+    if (unit<=0n || blocks<0n || bfree<0n) fail('IO_ERROR')
+    return {totalBytes:String(blocks*unit),freeBytes:String(bfree*unit),availableBytes:String(bavail*unit)}
+  }),
   tool('file.inspect','Inspect file','Get file or directory metadata and modification time.',{path},['path'],({path})=>{
     const stat=fs.lstatSync(path)
     return {type:kind(stat),size:stat.size,modified:stat.mtime.toISOString()}
@@ -654,10 +1071,15 @@ export const tools=[
   },['path'],read),
   tool('file.hash','Hash file','Compute the SHA-256 digest of a regular file.',{path},['path'],hash),
   tool('log.read','Read filtered log lines','Read complete UTF-8 lines with optional literal and severity filters.',logProperties,['path'],readLog),
+  tool('file.find','Find file content','Find overlapping zero-based byte offsets of case-sensitive literal UTF-8 in a regular file. Continue even on empty pages until eof.',{path,query:string(256),maxBytes:{...integer(65536),default:16384,description:'Candidate byte positions per page.'},limit:{...limit,default:50},cursor:{...string(146),description:'Continuation for the same path, query and unchanged file.'}},['path','query'],findFile),
+  tool('media.inspect','Inspect image header','Read PNG or GIF format and pixel dimensions from up to 33 header bytes without decoding or validating the full image.',{path},['path'],inspectMedia),
   tool('git.head','Git checkout identity','Read the current branch and commit ID from a local Git checkout.',{path},['path'],gitHead),
   tool('directory.list','List directory','List up to 100 immediate entries.',{path,limit},['path'],walk),
   tool('file.search','Search filenames','Find names containing query recursively, scanning up to 4096 entries.',
     {path,query:string(256),limit},['path','query'],walk),
+  tool('file.stage_binary','Stage binary replacement','Stage a replacement for an existing file using canonical padded base64. Limit both files to 1 MiB each. Verify both hashes and return metadata only.',
+    {path,contentBase64:string(4*Math.ceil(maxEdit/3),0),expectedSha256,sha256:expectedSha256},
+    ['path','contentBase64','expectedSha256','sha256'],stageBinary,false),
   tool('file.stage','Stage file edit','Preview UTF-8 replacement up to 1 MiB. Retains original and candidate in a sibling directory.',
     {path,content:string(maxEdit,0),expectedSha256},['path','content','expectedSha256'],stage,false),
   tool('file.apply','Apply file edit','Verify hashes, move the original aside and exclusively link the new file. The path is briefly absent. Requires hardlinks.',
@@ -667,5 +1089,10 @@ export const tools=[
   tool('file.recover','Recover interrupted file edit','Restore the verified original only when the target is missing after an interrupted move. Retains the stage for manual review and cleanup.',
     {path,stageId},['path','stageId'],recover,false),
   tool('file.discard','Discard staged edit','Permanently delete this verified stage and its rollback copy, leaving the target unchanged.',
-    {path,stageId},['path','stageId'],discard,false)
+    {path,stageId},['path','stageId'],discard,false),
+  inventoryTool('event.system','List Windows System events','metadata for up to 1000 recent Windows System events (newest first)'),
+  inventoryTool('event.application','List Windows Application events','metadata for up to 1000 recent Windows Application events (newest first)'),
+  inventoryTool('drive.list','List Windows drives','drive roots and types'),
+  inventoryTool('process.list','List Windows processes','process IDs and names'),
+  inventoryTool('service.list','List Windows services','service names and statuses')
 ]

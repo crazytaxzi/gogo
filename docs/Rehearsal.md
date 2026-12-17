@@ -6,6 +6,14 @@ Run the verifier separately on each Windows PC using the trusted source or packa
 node.exe C:\twin\scripts\Verify-Rehearsal.mjs --main C:\twin\src\main.mjs --scratch C:\qa --machine pc-a
 ```
 
+For a cross-volume check, supply another existing private scratch directory on a different local NTFS volume. The worker keeps its state under the first directory. It creates, edits and recovers disposable files under the second. Staging stays beside the target. The verifier checks both device IDs and rejects a second directory on the same volume. Use short paths of at most 45 characters for each scratch directory.
+
+```powershell
+node.exe C:\twin\scripts\Verify-Rehearsal.mjs --main C:\twin\src\main.mjs --scratch C:\qa --target-scratch D:\qa --machine pc-a --compact
+```
+
+Omit `--compact` for the four-tool profile. Run both profiles, then reverse the two scratch paths and repeat. Check the profile, distinct volume evidence, unrelated file check and final result. The verifier cleans its own temporary directories on both drives. This exercises file transactions with separate state and target volumes. It does not move a file between volumes or establish installed service permissions.
+
 Use the second PC's own machine ID on that PC. Record each exit code and JSON report with the corresponding release and physical PC. The machine field repeats the supplied ID. The mainHash field fingerprints the entry point only.
 
 The verifier starts a fresh local stdio worker and stages a small text edit. It reads the target and both working copies independently, compares SHA-256 digests and checks the first changed line. It exercises three automatic guards by supplying a different machine, a different path with identical bytes, and an intervening edit. It then applies the reviewed change, checks the resulting bytes, rolls it back, checks the restored bytes and discards the stage.

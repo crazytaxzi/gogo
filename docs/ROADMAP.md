@@ -27,7 +27,7 @@ Installed qualification continues in C01 and J03. See [verification](TESTING.md)
 
 ## Capabilities, routing and continuity
 
-- [ ] **D04** — Complete native file, process, service, network, development and media workflows with observable effects and recovery. [Native reads](NativeReads.md) cover binary and text ranges, filename search, filtered local logs and Git HEAD metadata. Installed identity, cross-drive checks, transfer recovery and broader providers remain open.
+- [ ] **D04** — Complete native file, process, service, network, development and media workflows with observable effects and recovery. [Native reads](NativeReads.md) cover directory-based drive capacity, binary and text ranges, filename and literal content search, filtered local logs, PNG and GIF header inspection and Git HEAD metadata. [File rehearsal](Rehearsal.md) checks separate state and target volumes in either profile. Packaged Windows workers can list local drives, processes and services. Installed identity, process and service controls, transfer recovery and broader providers remain open.
 - [ ] **D05** — Qualify Chrome and Firefox in managed and signed-in sessions, including navigation, scoped reads, input, transfers, recording, replay and stale references.
 - [ ] **D06** — Qualify OBS scene, stream and recording controls on isolated targets with verified outcomes.
 - [ ] **D07** — Qualify Photoshop document and layer operations, undo, export and controlled script execution on disposable work.

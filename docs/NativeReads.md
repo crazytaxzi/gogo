@@ -4,7 +4,19 @@ Use the local MCP worker with files and directories the running account can read
 
 ## Existing tool names
 
-Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `git.head` or `log.read` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
+Check the handler returned by `capabilities.describe` before using a familiar name. An existing owner definition or deletion named `drive.inspect`, `git.head`, `log.read`, `file.find`, `media.inspect`, `network.list`, `media.jpeg`, `media.wav`, `event.system` or `event.application` stays in the catalog during upgrade. To use a new handler under another name, bind it in the [local toolbox](Toolbox.md). On peers with independent definitions for the same name, inspect both histories before resolving the conflict. Selecting a prior deletion keeps the tool unavailable. Upgrade both peers before relying on catalog sync. Mixed versions with different sets of handlers have no compatibility guarantee.
+
+## Check space before writing
+
+Pass an existing absolute directory on the intended filesystem to `host.drive.inspect`. A drive root works too. Use the directory itself when a mount point could change which filesystem holds the destination.
+
+```jsonl
+{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.drive.inspect","args":{"path":"D:\\scratch"}}}}
+```
+
+The result gives filesystem totals in bytes as decimal strings to preserve integer precision. `totalBytes` is capacity, `freeBytes` is reported free space and `availableBytes` is space available to the calling account. Parse these as integers before comparing. Available space can change immediately. The check reserves no space and establishes no write permissions.
+
+Use an existing directory if the tool returns `ENOENT` or `NOT_DIRECTORY`. Check the account and the path on access denial. The tool creates no files and has no rollback step. It only queries the specified path. It does not enumerate volumes.
 
 ## Inspect, read and verify a file
 
@@ -39,3 +51,149 @@ Pass the absolute root of an ordinary checkout with a `.git` directory.
 The result reports whether HEAD identifies a branch, is detached or refers to an unborn branch. It reports the branch and stored commit ID when available. The object format is inferred from a 40- or 64-digit hexadecimal ID and is null for an unborn branch. The handler reads local HEAD and ref metadata directly. It launches no Git subprocess and makes no repository changes. It does not verify commit objects or report worktree changes. Linked worktrees, bare repositories and reftable storage are outside this workflow. Branch names are limited to 128 UTF-8 bytes, HEAD and loose refs to 1 KiB, and packed refs to 1 MiB.
 
 For compact calls, use `capabilities.define` with explicit `mode: "read"`, keeping the same outer response budget and handler arguments.
+
+## Find a literal in a file
+
+Use an absolute path to a regular file. `host.file.find` searches raw bytes, including binary data, for the exact UTF-8 encoding of a case-sensitive `query` (1–256 UTF-16 code units).
+
+```jsonl
+{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.file.find","args":{"path":"C:\\scratch\\sample.bin","query":"aba","maxBytes":8192,"limit":25},"maxResponseBytes":6144}}}
+```
+
+`offsets` lists zero-based byte positions, including overlapping matches. Searching `ababa` for `aba` returns positions 0 and 2. The response omits file contents. Each call checks up to `maxBytes` candidate starting positions (1–65,536, default 16,384), reading ahead to catch matches across the boundary. `limit` caps matches per page (1–100, default 50).
+
+Even if `offsets` is empty, pass `nextCursor` as `args.cursor` until `eof` is true and `nextCursor` is null. Keep the handler, path, query and file unchanged. If the cursor is rejected or the file changes, discard earlier results and restart without a cursor.
+
+## Inspect PNG or GIF dimensions
+
+Pass an absolute path to a local image.
+
+```jsonl
+{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.media.inspect","args":{"path":"C:\\scratch\\sample.png"}}}}
+```
+
+`host.media.inspect` reads up to 33 bytes and returns `format` (`png` or `gif`), `width` and `height` in pixels. It checks PNG IHDR fields and CRC or the GIF version and logical screen dimensions. A valid header alone cannot establish that the image decodes.
+
+For `UNSUPPORTED_MEDIA`, check that the file is PNG or GIF. For `INVALID_MEDIA`, retry with an intact copy.
+
+## Inspect JPEG and WAV headers
+
+Run the local MCP worker on Node.js 24. Use an absolute path to a readable regular file. Path components must be free of symlinks, and paths to protected MCP state or reserved `.twin-` entries are refused.
+
+Read dimensions from an existing JPEG in a standard session.
+
+```jsonl
+{"jsonrpc":"2.0","id":25,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.media.jpeg","args":{"path":"C:\\scratch\\photo.jpg"}}}}
+```
+
+An 8-bit baseline JPEG that is 640 by 480 pixels produces this `structuredContent`.
+
+```json
+{"format":"jpeg","width":640,"height":480,"progressive":false}
+```
+
+The reader looks for an 8-bit baseline, extended sequential or progressive frame header (SOF0, SOF1 or SOF2) in the first 256 KiB and checks segment lengths. Only SOF2 sets `progressive` to `true`. The result describes the frame header and leaves image scans unverified.
+
+Read the audio format from an existing PCM WAV in a compact session.
+
+```jsonl
+{"jsonrpc":"2.0","id":26,"method":"tools/call","params":{"name":"capabilities.define","arguments":{"mode":"read","ref":"host.media.wav","args":{"path":"C:\\scratch\\tone.wav"}}}}
+```
+
+One second of mono 16-bit PCM at 8,000 Hz produces this `structuredContent`.
+
+```json
+{"format":"wav","channels":1,"sampleRate":8000,"bitsPerSample":16,"dataBytes":16000}
+```
+
+The WAV reader supports little-endian RIFF with PCM format tag `1` at 8, 16, 24 or 32 bits per sample. It checks the declared RIFF and chunk lengths, format fields, sample frame alignment and chunk padding. `dataBytes` is the byte count declared by the data chunk, excluding padding. The reader skips the audio payload and allows up to 256 KiB of header and other metadata.
+
+For `UNSUPPORTED_MEDIA`, check the actual format and codec or use a copy in a supported encoding. For `INVALID_MEDIA`, check for a truncated or malformed file or a header that exceeds the read limit. Retry with an intact copy. For `FILE_CHANGED`, wait for the writer to finish or use a stable copy. For `ENOENT` or access denial, verify the path and the worker account’s read permissions.
+
+## List local network interfaces
+
+Run the local MCP worker on Node.js 24 on the machine whose interface addresses you want to list. `host.network.list` uses `os.networkInterfaces()` and needs no Windows inventory provider or network connection. Each item contains `name`, `address`, `family` (`IPv4` or `IPv6`) and `internal`, the flag reported by Node.js for internal addresses such as loopback. The tool makes no external connections or DNS queries and returns no MAC addresses.
+
+```jsonl
+{"jsonrpc":"2.0","id":27,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.network.list","args":{"limit":1},"maxResponseBytes":2048}}}
+```
+
+A first page containing a loopback address can look like this when more addresses follow.
+
+```json
+{"items":[{"name":"lo","address":"127.0.0.1","family":"IPv4","internal":true}],"nextOffset":1}
+```
+
+Rows are sorted in ordinal order by name, address and family, then by `internal`. Optional integer arguments are `offset` (0–1,000,000, default 0) and `limit` (1–100, default 25). Pass `nextOffset` as the next `offset` until it is `null`. A response budget can shorten a page. For `RESULT_TOO_LARGE`, raise `maxResponseBytes` within the [response limits](INTERFACES.md#response-budgets-and-continuation). Each page uses a fresh local snapshot, so interface changes can cause repeats or omissions. Restart at `offset: 0` if the snapshot changes during paging.
+
+## Local Windows inventory
+
+Run the packaged server on the Windows machine you want to inspect. It uses the package’s `runtime/node.exe` and `Sentionce.Service.exe` under the same root as `src/`. These reads work within the current account’s permissions and require no service registration.
+
+| Reference | Fields per item | Order |
+| --- | --- | --- |
+| `host.drive.list` | `root`, `type` | Drive root |
+| `host.process.list` | `pid`, `name` (short name) | Numeric PID |
+| `host.service.list` | `name`, `status` | Service name |
+
+Drive results omit `Network`, `Unknown` and `NoRootDirectory` entries. Items that exit or become inaccessible may be missing. The reads expose no command lines, executable paths or service configuration and cannot control processes or services.
+
+To request one drive, use these `tools/call` parameters in the full profile.
+
+```json
+{"name":"capabilities.read","arguments":{"ref":"host.drive.list","args":{"limit":1}}}
+```
+
+The compact profile uses the same arguments with `mode` set to `read`.
+
+```json
+{"name":"capabilities.define","arguments":{"mode":"read","ref":"host.drive.list","args":{"limit":1}}}
+```
+
+For example, a machine with two fixed drives might return this first page in `structuredContent`.
+
+```json
+{"items":[{"root":"C:\\","type":"Fixed"}],"nextOffset":1}
+```
+
+All three reads take optional integer arguments `offset` (0–1,000,000, default 0) and `limit` (1–100, default 25). Pass `nextOffset` as the next `offset` until it is `null`. A response budget can shorten a page. Each call takes a fresh snapshot, so changes between calls can cause repeats or omissions.
+
+Search omits unavailable handlers and their aliases. Describe a known reference to see `available: false` and the reason. Reads return `WINDOWS_REQUIRED` outside Windows or `WINDOWS_PROVIDER_REQUIRED` on Windows when running from source or missing the packaged provider.
+
+## Read recent Windows events
+
+Use the packaged Windows worker described above. The account running the worker needs permission to read the requested channel. `host.event.system` reads the local System channel and `host.event.application` reads the local Application channel. The reference selects the channel. The only handler arguments are the optional `offset` and `limit` described above.
+
+Read the newest System record in a standard session.
+
+```jsonl
+{"jsonrpc":"2.0","id":28,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.event.system","args":{"limit":1},"maxResponseBytes":2048}}}
+```
+
+When more System records follow, `structuredContent` can look like this.
+
+```json
+{"items":[{"recordId":"87541","eventId":12,"level":4,"timeUtc":"2026-04-03T14:07:51.424Z","provider":"Microsoft-Windows-Kernel-General"}],"nextOffset":1}
+```
+
+Read the newest Application record in a compact session.
+
+```jsonl
+{"jsonrpc":"2.0","id":29,"method":"tools/call","params":{"name":"capabilities.define","arguments":{"mode":"read","ref":"host.event.application","args":{"limit":1},"maxResponseBytes":2048}}}
+```
+
+| Field | Value |
+| --- | --- |
+| `recordId` | Positive decimal string in the signed 64-bit range, without leading zeros. Keep it as a string or parse it as a `BigInt` to preserve precision. |
+| `eventId` | Windows event identifier from 0 to 65,535. |
+| `level` | The Windows level byte from 0 to 255, or `null` if absent. |
+| `timeUtc` | UTC timestamp in `yyyy-MM-ddTHH:mm:ss.fffZ` format. |
+| `provider` | Nonblank provider name of at most 256 UTF-16 code units, with well-formed Unicode and no control characters. |
+
+The result contains only these five fields per event. It excludes event payloads and messages, machine names, SIDs and user data. Provider names and timestamps can still reveal local activity. Review them before sharing results outside the intended audience.
+
+Each call takes a fresh snapshot of up to the newest 1,000 records in that channel, ordered by descending record ID. Follow `nextOffset` in the same channel until it is `null`. A response budget can shorten a page. An empty log, an offset beyond the available rows, or an offset of 1,000 or more yields `{"items":[],"nextOffset":null}`. New records or log maintenance can shift offsets between requests. Restart at `offset: 0` if you need to refresh the view.
+
+Describe the event reference to check package readiness. Use `capabilities.describe` in a standard session or `capabilities.define` with `mode: "describe"` in compact. For `WINDOWS_REQUIRED`, run the read on Windows. For `WINDOWS_PROVIDER_REQUIRED`, run the packaged worker with its bundled runtime and provider together. An `ACCESS_DENIED` result calls for checking the worker account's permissions for that channel.
+
+For `RESULT_TOO_LARGE`, raise `maxResponseBytes` within the [response limits](INTERFACES.md#response-budgets-and-continuation). For `INVENTORY_BUSY` or `INVENTORY_TIMEOUT`, retry when other inventory calls have finished. For persistent `INVENTORY_FAILED` or `INVENTORY_INVALID_RESPONSE`, verify that the worker and provider come from the same package and check that Windows can read the channel under the same account.

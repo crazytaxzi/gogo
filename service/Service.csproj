@@ -13,6 +13,10 @@
       <HintPath>$(MSBuildSDKsPath)\..\runtimes\win\lib\net10.0\System.ServiceProcess.ServiceController.dll</HintPath>
       <Private>true</Private>
     </Reference>
+    <Reference Include="System.Diagnostics.EventLog">
+      <HintPath>$(MSBuildSDKsPath)\..\runtimes\win\lib\net10.0\System.Diagnostics.EventLog.dll</HintPath>
+      <Private>true</Private>
+    </Reference>
   </ItemGroup>
   <Import Project="..\build\Runtime.targets" />
 </Project>

@@ -21,19 +21,22 @@ const machineId = /^(?!(?:host|remote)$)[a-z0-9][a-z0-9_-]{0,63}$/i
 
 function options() {
   const { values, tokens } = parseArgs({
-    options: { main: { type: 'string' }, scratch: { type: 'string' }, machine: { type: 'string' } },
+    options: { main: { type: 'string' }, scratch: { type: 'string' }, machine: { type: 'string' },
+      'target-scratch': { type: 'string' }, compact: { type: 'boolean' } },
     tokens: true
   })
   assert.equal(process.platform, 'win32', 'This rehearsal requires Windows')
-  assert.equal(tokens.length, 3, 'Supply each of --main, --scratch and --machine exactly once')
+  assert.equal(tokens.length, Object.keys(values).length, 'Supply each option only once')
+  const target = values['target-scratch']
   assert.ok(machineId.test(values.machine ?? ''), 'Supply a physical machine ID')
   assert.equal(basename(values.main ?? ''), 'main.mjs', 'Supply the trusted package entry point')
-  for (const p of [values.main, values.scratch]) {
+  for (const p of [values.main, values.scratch, target ?? values.scratch]) {
     assert.ok(/^[a-z]:\\/i.test(p ?? '') && win32.normalize(p) === p && !p.slice(2).includes(':'),
       'Use normalized local Windows drive paths')
   }
   assert.ok(values.scratch.length <= 45, 'Choose a short scratch path')
-  return values
+  if (target) assert.ok(target.length <= 45, 'Choose a short target scratch path')
+  return { ...values, target }
 }
 
 async function within(promise, ms, reason) {
@@ -48,12 +51,12 @@ async function within(promise, ms, reason) {
   }
 }
 
-function connect(main, machine, base, state) {
+function connect(main, machine, base, state, compact) {
   const env = { ...process.env, TMP: base, TEMP: base }
   delete env.NODE_OPTIONS
   delete env.NODE_PATH
   delete env.TWIN_SESSION_CHANNEL
-  const child = spawn(process.execPath, [main, '--machine', machine, '--state', state], {
+  const child = spawn(process.execPath, [main, '--machine', machine, '--state', state, ...(compact ? ['--compact'] : [])], {
     cwd: base, stdio: ['pipe', 'pipe', 'pipe'], env, windowsHide: true
   })
   const exited = once(child, 'exit')
@@ -79,7 +82,8 @@ function connect(main, machine, base, state) {
   }
 
   async function tool(name, fields) {
-    const reply = await call('tools/call', { name: 'capabilities.' + name, arguments: fields })
+    const method = compact ? 'capabilities.define' : 'capabilities.' + name
+    const reply = await call('tools/call', { name: method, arguments: compact ? { ...fields, mode: name } : fields })
     if (reply.error) return { rpcError: reply.error.code }
     const { structuredContent, content, isError } = reply.result
     assert.equal(content.length, 1)
@@ -97,7 +101,8 @@ function connect(main, machine, base, state) {
       assert.equal(hello.result.serverInfo.name, 'Twin ' + machine)
       await call('notifications/initialized', {}, true)
       const list = await call('tools/list', {})
-      assert.ok(list.result.tools.some(tool => tool.name === 'capabilities.run'))
+      assert.equal(list.result.tools.length, compact ? 2 : 4)
+      assert.ok(list.result.tools.some(tool => tool.name === (compact ? 'capabilities.define' : 'capabilities.run')))
     },
     run: (ref, args, target = machine) => tool('run', { ref: 'host.' + ref, args, target, operationId: 'c05-' + ++operation }),
     read: (ref, args) => tool('read', { ref: 'host.' + ref, args }),
@@ -200,7 +205,8 @@ async function rehearse(app, machine, folder, evidence) {
   const pendingDiscardRefusal = assertGuard(await app.run('file.discard', recover), 'UNSAFE_STAGE')
   await verifyDisk(path, original)
   await verifyDisk(held, original)
-  evidence.push({ operation: 'recover from simulated move-before-link',
+  await verifyDisk(alias, original)
+  evidence.push({ operation: 'recover from simulated move-before-link', unrelatedFileIntact: true,
     restoredHash: originalHash, heldBytesRetained: true, existingTargetRefusal, pendingDiscardRefusal })
 }
 
@@ -208,17 +214,30 @@ async function main() {
   const config = options()
   const scratch = await realpath(config.scratch)
   assert.equal(scratch.toLowerCase(), config.scratch.toLowerCase(), 'Scratch must resolve to its given path')
+  const target = config.target && await realpath(config.target)
+  if (target) {
+    assert.equal(target.toLowerCase(), config.target.toLowerCase(), 'Target must resolve to its given path')
+    assert.notEqual((await lstat(target, { bigint: true })).dev, (await lstat(scratch, { bigint: true })).dev,
+      'Choose scratch directories on distinct volumes')
+  }
   const mainHash = hash(await readFile(config.main))
   const base = await mkdtemp(join(scratch, 'c05-'))
   const state = join(base, 'state')
-  const folder = join(base, 'files')
+  let targetBase
   const evidence = []
   let app
   let failed
   try {
     await mkdir(state, { mode: 0o700 })
+    if (target) targetBase = await mkdtemp(join(target, 'c05-target-'))
+    const folder = join(targetBase ?? base, 'files')
     await mkdir(folder, { mode: 0o700 })
-    app = connect(config.main, config.machine, base, state)
+    if (target) {
+      assert.notEqual((await lstat(state, { bigint: true })).dev, (await lstat(folder, { bigint: true })).dev)
+      evidence.push({ operation: 'distinct volumes', stateRoot: win32.parse(state).root,
+        targetRoot: win32.parse(folder).root })
+    }
+    app = connect(config.main, config.machine, base, state, config.compact)
     await app.ready()
     await rehearse(app, config.machine, folder, evidence)
   } catch (err) {
@@ -229,15 +248,19 @@ async function main() {
     } catch (err) {
       failed ??= err
     }
-    try {
-      assert.ok(!app || app.stopped(), 'Child is still active')
-      await rm(base, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
-    } catch (err) {
-      failed ??= err
-      console.error('Cleanup unconfirmed for disposable directory ' + base)
+    for (const dir of [targetBase, base].filter(Boolean)) {
+      try {
+        assert.ok(!app || app.stopped(), 'Child is still active')
+        await rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+        await missing(dir)
+      } catch (err) {
+        failed ??= err
+        console.error('Cleanup unconfirmed for disposable directory ' + dir)
+      }
     }
   }
   console.log(JSON.stringify({ machine: config.machine, node: process.version, mainHash, syntheticOnly: true,
+    profile: config.compact ? 'compact' : 'standard', crossVolume: Boolean(target),
     simulatedInterruption: true, evidence, result: failed ? 'FAIL' : 'PASS' }, null, 2))
   if (failed) throw failed
 }

@@ -1,6 +1,6 @@
 # Write claims and recovery
 
-Local MCP writes carry a stable operation ID and installation target. The worker binds them to its local owner scope. Standalone stdio relies on the trusted parent, and the Windows broker checks the connecting account, integrity level and session. It records the resolved handler, catalog revision, canonical request and creation time before calling a provider. A second request with different inputs, owner, target or tool cannot use that claim. The original receipt remains available after a catalog edit, disable or deletion. File staging retains hashes, stage ID and line counts. Only the initial successful caller can receive a transient preview.
+Local MCP writes carry a stable operation ID and installation target. The worker binds them to its local owner scope. Standalone stdio relies on the trusted parent, and the Windows broker checks the connecting account, integrity level and session. It records the resolved handler, catalog revision, canonical request and creation time before calling a provider. A second request with different inputs, owner, target or tool cannot use that claim. The original receipt remains available after a catalog edit, disable or deletion. Text staging retains hashes, stage ID and line counts. Only the initial successful text-staging caller can receive a transient preview.
 
 ## Witness placement
 
@@ -10,9 +10,75 @@ The continuity store binds the witness path, installation secret and file identi
 
 A missing, substituted or differently configured witness cannot initialize a fresh write history over an enrolled installation. Older installations without a witness binding require reconciliation before writes resume. Preserve existing files if startup reports `STATE_DISCONTINUITY` or `UNSAFE_STATE`. A missing witness directory itself may prevent startup. Keep the witness for the installation's lifetime and retain it past retirement while any outstanding claim, backup or successor could still act.
 
+## Transfer bytes between local workers
+
+Connect directly to the source and destination workers in separate [MCP sessions](INTERFACES.md#profiles-and-addressing). Run `host.file.hash` and `host.file.read` on the source. Run `host.file.stage_binary` and any follow-up write on the destination using that installation's machine ID as `target`. The client carries the bytes between sessions. If the destination already has an owner definition or deletion named `file.stage_binary`, it keeps that catalog entry on upgrade. Describe the reference to confirm the handler. If needed, bind `file.stage_binary` to a new name in the [local toolbox](Toolbox.md).
+
+Choose an existing, writable regular file as the destination. Use an absolute local path without symlinks, protected state or reserved `.twin-` components. Both the original and candidate may be empty and are limited to 1,048,576 bytes each. Applying requires a single-link destination, permission to create sibling files and a filesystem that supports hard links. The path is briefly absent during replacement, so pause other writers and any readers that require continuous access. The workflow replaces file contents and takes an existing destination as a prerequisite.
+
+1. Hash the source with `host.file.hash` and retain its `size` and `sha256`. Start `host.file.read` at `offset: 0` with `encoding: "base64"`. Request up to 65,536 bytes per call. The [response budget](INTERFACES.md#response-budgets-and-continuation) can shorten the page.
+2. Check that each reply's `offset`, `size` and `encoding` match the requested offset, the recorded size and `base64`. Decode each `data` page separately and check that its decoded length matches `bytes`. Advance `offset` by `bytes` and stop on `eof`. After losing a read reply, request the first offset you have yet to accept and append each verified page once. After a source change, an invalid page or zero progress before `eof`, discard the partial buffer and hash and read the source again. For `RESULT_TOO_LARGE`, reduce `length` or raise the response budget.
+3. Concatenate the decoded bytes in offset order. Compare the total length and SHA-256 of the complete buffer with the source's recorded `size` and `sha256`. On mismatch, discard the assembled bytes and start again with a stable source. Encode the verified buffer once as standard padded base64 for `contentBase64`. The encoding must be canonical, with no whitespace or URL-safe substitutions, and is limited to 1,398,104 characters. Use an empty string for an empty candidate.
+4. Hash the destination with `host.file.hash`. Pass the destination `path`, its digest as `expectedSha256`, the verified source digest as `sha256` and `contentBase64` to `host.file.stage_binary`. The stage retains copies of the original and candidate in a sibling directory. The reply and retained outcome contain only `stageId`, `expectedSha256`, `sha256` and the decoded length `bytes`. The write witness encrypts the canonical request, including `contentBase64`. Protect the source pages, staged files and client buffers as you would the original files.
+
+`INVALID_INPUT` indicates invalid arguments or a noncanonical encoding. `FILE_TOO_LARGE` indicates that the original or the decoded candidate exceeds the byte limit. On `HASH_MISMATCH`, review the source buffer and destination before proceeding. `NO_CHANGE` means the destination already has the candidate's digest. After a recorded refusal, use a new operation ID for a new request.
+
+### Disposable example
+
+With a writable `C:\scratch` directory on each example machine, create the source on the source machine and the existing destination on the destination machine. These commands refuse to overwrite existing files.
+
+```powershell
+# Run on the source machine.
+node -e "require('node:fs').writeFileSync('C:/scratch/source.bin', Buffer.from([0,255,128,65,42]), {flag:'wx'})"
+# Run on the destination machine.
+node -e "require('node:fs').writeFileSync('C:/scratch/destination.bin', Buffer.from([67,39,0]), {flag:'wx'})"
+```
+
+Send these requests to the initialized source worker in a standard session. The second read uses `offset: 2` because the first page returns two bytes.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.file.hash","args":{"path":"C:\\scratch\\source.bin"}}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.file.read","args":{"path":"C:\\scratch\\source.bin","offset":0,"length":2,"encoding":"base64"},"maxResponseBytes":2048}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"capabilities.read","arguments":{"ref":"host.file.read","args":{"path":"C:\\scratch\\source.bin","offset":2,"length":3,"encoding":"base64"},"maxResponseBytes":2048}}}
+```
+
+The pages return `AP8=` and `gEEq`. This Node.js example reassembles those two `data` fields and checks against the digest and size returned by `host.file.hash`.
+
+```js
+const { createHash } = require('node:crypto')
+const source = { size: 5, sha256: '11a89792d21747aede3716425fecdcbb5c1e1564de3840e4c7caa71c195783d5' }
+const bytes = Buffer.concat(['AP8=', 'gEEq'].map(data => Buffer.from(data, 'base64')))
+if (bytes.length !== source.size || createHash('sha256').update(bytes).digest('hex') !== source.sha256) {
+  throw new Error('Source hash or size mismatch')
+}
+const contentBase64 = bytes.toString('base64') // AP+AQSo=
+```
+
+Send the destination hash request to the initialized destination worker in a compact session. Confirm its digest is `29db495ce942479c0a12fa12bedde654ec405c08fab5f7e4423f61af352cad2b` before submitting the stage request. Replace `Destination-1` with the destination's actual machine ID. In a standard session, use `capabilities.read` and `capabilities.run` and omit `mode`.
+
+```jsonl
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"capabilities.define","arguments":{"mode":"read","ref":"host.file.hash","args":{"path":"C:\\scratch\\destination.bin"}}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"capabilities.define","arguments":{"mode":"run","ref":"host.file.stage_binary","target":"Destination-1","operationId":"transfer-stage-1","args":{"path":"C:\\scratch\\destination.bin","contentBase64":"AP+AQSo=","expectedSha256":"29db495ce942479c0a12fa12bedde654ec405c08fab5f7e4423f61af352cad2b","sha256":"11a89792d21747aede3716425fecdcbb5c1e1564de3840e4c7caa71c195783d5"}}}}
+```
+
+### Apply, verify and clean up
+
+Keep the stage reply and use its `stageId` with the same destination path. Assign a distinct operation ID to each planned write. If a write reply disappears, check `host.operation.status` with that operation ID on the same installation, then retry the identical request under the same operation ID to recover its outcome. Preserve the stage and witness if the outcome is uncertain. A new operation ID would make a new claim.
+
+| Action | Destination arguments and follow-up |
+| --- | --- |
+| `host.file.apply` | Pass `path`, `stageId`, `expectedSha256` and `sha256` from the stage request and reply. Read `host.file.hash` afterward and check the digest against the verified source digest. |
+| `host.file.rollback` | Pass `path`, `stageId` and the applied candidate digest as `expectedSha256`. Verify the destination hash against the original digest afterward. |
+| `host.file.recover` | Use `path` and `stageId` to restore the verified original after an interrupted move, when the destination is missing and the stage contains the required evidence. Keep the stage for review afterward. |
+| `host.file.discard` | Pass `path` and `stageId` only after verifying the destination, settling any uncertain claims and deciding the rollback copy is no longer needed. Discard permanently deletes the stage and its rollback copy. |
+
+If a stage is partial, tampered with or fails verification, retain the folder and its witness for reconciliation. Cleanup of a verified stage is a separate write. It leaves the destination bytes alone and cannot substitute for resolving an unknown apply or rollback.
+
 ## Lost replies
 
-Retry the identical request on the original machine. On an acknowledged write, the worker authenticates the original result. A recorded preflight refusal for recovery or discard replays as the same refusal even if the filesystem later changes. The status tool returns a summary. It omits canonical arguments, raw provider results and preview contents.
+Retry the identical request on the original machine. On an acknowledged write, the worker authenticates the original result. A recorded preflight refusal for recovery or discard replays as the same refusal even if the filesystem later changes. If the OS reports a busy file during read-only preparation, the worker records `EBUSY`. Check the refusal with `operation.status`. After releasing the lock, review the current file and submit a fresh operation ID. Reusing the previous ID returns its original refusal. A busy error after the write starts can leave an unknown outcome. Reconcile that operation before trying another write.
+
+The status tool returns a summary. It omits canonical arguments, raw provider results and preview contents.
 
 When the ledger shows an uncertain claim, the worker first looks for its sealed outcome. The catalog, incident and job providers commit a result authenticated for the exact claim inside their own effect transaction. Reconciliation can verify that provider receipt even after later provider changes. File staging checks the nonce reserved for this claim, the stage binding and both versions' hashes. Apply and rollback check the bound stage, displaced inode evidence and current target hash. Recovery and discard compare the recorded precondition and filesystem proof. After a partial discard or a race during recovery, ambiguous evidence leaves the original claim uncertain. An identical target digest by itself cannot identify which writer installed the target. Keep the stage and any retained proof until reconciliation. These checks inspect local supported providers. Future remote providers need their own authenticated operation-bound receipt or validated postcondition.
 

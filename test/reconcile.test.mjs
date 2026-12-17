@@ -27,9 +27,10 @@ const definition={id:'local.info',title:'Local info',description:'System informa
 function crashAfterProvider(options,req) {
   const url=new URL('../src/app.mjs',import.meta.url).href
   const code=`
+    import fs from 'node:fs'
     import { DatabaseSync } from 'node:sqlite'
     import { createApp } from ${JSON.stringify(url)}
-    const [options,req]=JSON.parse(process.argv[1])
+    const [options,req]=JSON.parse(fs.readFileSync(0,'utf8'))
     const app=createApp(options)
     const prepare=DatabaseSync.prototype.prepare
     DatabaseSync.prototype.prepare=function(sql) {
@@ -38,8 +39,9 @@ function crashAfterProvider(options,req) {
     }
     await app.dispatch('capabilities.run',req)
   `
-  const child=spawnSync(process.execPath,['--input-type=module','-e',code,JSON.stringify([options,req])],{encoding:'utf8',timeout:10000})
-  assert.equal(child.status,73,child.stderr)
+  const child=spawnSync(process.execPath,['--input-type=module','-e',code],
+    {input:JSON.stringify([options,req]),encoding:'utf8',timeout:10000})
+  assert.equal(child.status,73,'worker did not exit before sealing the provider result')
 }
 
 test('catalog provider receipt survives worker death and later independent catalog changes',async t=>{
@@ -263,3 +265,152 @@ test('sealed recovery survives death before proof cleanup and replay releases th
   assert.equal(fs.statSync(path).nlink,1)
   assert.equal(readFileSync(path,'utf8'),'before')
 })
+
+const binaryDigest=value=>createHash('sha256').update(value).digest('hex')
+const binaryOriginal=Buffer.concat([Buffer.from('original-private-bytes'),Buffer.from([0,255])])
+const binaryCandidate=Buffer.concat([Buffer.from([255,0,128]),Buffer.from('transfer-private-bytes')])
+const stageFolders=root=>readdirSync(root).filter(name=>name.startsWith('.twin-'))
+
+function binaryFixture(t) {
+  const f=fixture(t)
+  const path=join(f.root,'target.bin')
+  writeFileSync(path,binaryOriginal)
+  const req=request('file.stage_binary',{path,contentBase64:binaryCandidate.toString('base64'),
+    expectedSha256:binaryDigest(binaryOriginal),sha256:binaryDigest(binaryCandidate)},'binary')
+  const status=app=>app.dispatch('capabilities.read',{ref:'host.operation.status',args:{operationId:req.operationId}})
+  return {...f,path,req,status}
+}
+
+function binaryEvidence(path) {
+  const {dev,ino,nlink,mtimeNs}=fs.lstatSync(path,{bigint:true})
+  return {dev,ino,nlink,mtimeNs,digest:binaryDigest(readFileSync(path))}
+}
+
+// Inspect the actual stores, including uncheckpointed SQLite pages after exit.
+// The two private files in the stage and the destination are outside the stores.
+function checkBinaryPrivacy({stateDir,writeWitnessPath}) {
+  const files=readdirSync(stateDir,{recursive:true}).map(name=>join(stateDir,name))
+  for (const suffix of ['','-wal','-shm','-journal'])
+    if (existsSync(writeWitnessPath+suffix)) files.push(writeWitnessPath+suffix)
+  for (const path of files) {
+    if (!fs.lstatSync(path).isFile()) continue
+    const data=readFileSync(path)
+    for (const text of ['original-private-bytes','transfer-private-bytes',binaryCandidate.toString('base64')])
+      assert.equal(data.includes(text),false,'plaintext transfer data in a state file')
+  }
+}
+
+test('binary stage recovers the exact reserved result after worker death without repeating the write',async t=>{
+  const {root,options,open,path,req,status}=binaryFixture(t)
+  const target=binaryEvidence(path)
+  crashAfterProvider(options,req)
+  checkBinaryPrivacy(options)
+  const stages=stageFolders(root)
+  assert.equal(stages.length,1)
+  assert.match(stages[0],/^\.twin-[a-f0-9]{32}$/)
+  const folder=join(root,stages[0]), nonce=stages[0].slice(6)
+  const {expectedSha256,sha256}=req.args
+  const stageId=nonce+expectedSha256+binaryDigest(JSON.stringify([path,expectedSha256,sha256,nonce]))
+  const expected={stageId,expectedSha256,sha256,bytes:binaryCandidate.length}
+  const evidence=()=>readdirSync(folder).sort().map(name=>[name,binaryEvidence(join(folder,name))])
+  const before=evidence()
+  assert.deepEqual(before.map(([name,file])=>[name,file.digest]),[['candidate',sha256],['original',expectedSha256]])
+  assert.deepEqual(binaryEvidence(path),target)
+
+  const app=open()
+  assert.equal((await status(app)).state,'UNKNOWN')
+  await assert.rejects(run(app,{...req,args:{...req.args,contentBase64:''}}),{code:'OPERATION_CONFLICT'})
+  assert.deepEqual(await run(app,req),expected)
+  assert.deepEqual(await run(app,req),expected)
+  await app.close()
+  const restarted=open()
+  assert.deepEqual(await run(restarted,req),expected)
+  const receipt=await status(restarted)
+  assert.equal(receipt.state,'COMPLETED')
+  assert.equal(receipt.tool,'file.stage_binary')
+  assert.deepEqual(Object.keys(receipt).sort(),['completedAt','createdAt','operationId','revision','state','target','tool'])
+  assert.deepEqual(stageFolders(root),stages)
+  assert.deepEqual(evidence(),before)
+  assert.deepEqual(binaryEvidence(path),target)
+  await restarted.close()
+  checkBinaryPrivacy(options)
+
+  const {DatabaseSync}=await import('node:sqlite')
+  const db=new DatabaseSync(join(options.stateDir,'operations.sqlite'),{readOnly:true})
+  try {
+    const row=db.prepare('SELECT result FROM operations WHERE operationId=?').get(req.operationId)
+    assert.deepEqual(JSON.parse(row.result),{value:expected})
+  } finally { db.close() }
+})
+
+test('binary preflight refusal remains final after the target becomes eligible',async t=>{
+  const {root,options,open,path,req,status}=binaryFixture(t)
+  writeFileSync(path,'different version')
+  const app=open()
+  await assert.rejects(run(app,req),{code:'HASH_MISMATCH'})
+  assert.equal((await status(app)).declined,'HASH_MISMATCH')
+  await app.close()
+  writeFileSync(path,binaryOriginal)
+  const target=binaryEvidence(path)
+  const restarted=open()
+  await assert.rejects(run(restarted,req),{code:'HASH_MISMATCH'})
+  await assert.rejects(run(restarted,{...req,args:{...req.args,sha256:'0'.repeat(64)}}),{code:'OPERATION_CONFLICT'})
+  assert.deepEqual(stageFolders(root),[])
+  assert.equal((await run(restarted,{...req,operationId:'fresh'})).bytes,binaryCandidate.length)
+  assert.equal(stageFolders(root).length,1)
+  assert.deepEqual(binaryEvidence(path),target)
+  await restarted.close()
+  checkBinaryPrivacy(options)
+})
+
+function crashDuringBinaryStage(options,req) {
+  const code=`
+    import fs from 'node:fs'
+    import {basename,dirname} from 'node:path'
+    import {createApp} from ${JSON.stringify(new URL('../src/app.mjs',import.meta.url).href)}
+    const [options,req]=JSON.parse(fs.readFileSync(0,'utf8'))
+    const app=createApp(options), write=fs.writeFileSync
+    fs.writeFileSync=(path,...rest)=>{
+      write(path,...rest)
+      if (typeof path==='string' && basename(path)==='original' &&
+          basename(dirname(path)).startsWith('.twin-')) process.exit(77)
+    }
+    await app.dispatch('capabilities.run',req)
+  `
+  const child=spawnSync(process.execPath,['--input-type=module','-e',code],
+    {input:JSON.stringify([options,req]),encoding:'utf8',timeout:10000})
+  assert.equal(child.status,77,'worker did not exit after writing the original')
+}
+
+for (const damage of ['missing candidate','changed candidate','changed original','extra link','wrong nonce'])
+  test('binary stage after worker death stays unknown with '+damage,async t=>{
+    const {root,open,options,path,req,status}=binaryFixture(t)
+    const target=binaryEvidence(path)
+    if (damage==='missing candidate') crashDuringBinaryStage(options,req)
+    else crashAfterProvider(options,req)
+    const stages=stageFolders(root)
+    assert.equal(stages.length,1)
+    let folder=join(root,stages[0])
+    const candidate=join(folder,'candidate'), original=join(folder,'original')
+    if (damage==='missing candidate') assert.deepEqual(readdirSync(folder),['original'])
+    if (damage==='changed candidate') writeFileSync(candidate,Buffer.alloc(binaryCandidate.length))
+    if (damage==='changed original') writeFileSync(original,Buffer.alloc(binaryOriginal.length))
+    if (damage==='extra link') fs.linkSync(candidate,join(root,'alias.bin'))
+    if (damage==='wrong nonce') {
+      const moved=folder.slice(0,-1)+(folder.endsWith('0')?'1':'0')
+      renameSync(folder,moved)
+      folder=moved
+    }
+    const evidence=()=>[stageFolders(root),readdirSync(folder).sort().map(name=>[name,binaryEvidence(join(folder,name))])]
+    const damaged=evidence()
+    for (let attempt=0;attempt<2;attempt++) {
+      const app=open()
+      await assert.rejects(run(app,req),{code:'OPERATION_UNKNOWN'})
+      assert.equal((await status(app)).state,'UNKNOWN')
+      await assert.rejects(run(app,{...req,operationId:'another'}),{code:'RECONCILIATION_REQUIRED'})
+      assert.deepEqual(evidence(),damaged)
+      assert.deepEqual(binaryEvidence(path),target)
+      await app.close()
+    }
+    checkBinaryPrivacy(options)
+  })

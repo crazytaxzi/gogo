@@ -84,6 +84,11 @@ function matchesLocal(row,query) {
   return terms?.every(term=>words.some(word=>word.startsWith(term)))
 }
 
+function readiness(tool) {
+  const reason=tool.unavailable?.()
+  return reason ? {available:false,reason} : {}
+}
+
 function bindDefinition(fields) {
   return {...fields,inputSchema:io.get(fields.handler).inputSchema}
 }
@@ -565,7 +570,8 @@ export function createApp(options) {
         validate(params,shape({query:{...string,maxLength:1024,pattern:'\\S'},limit,offset:offsetLimit},['query']))
         const {query,limit:windowSize=searchLimit,offset=0} = params
         check(offset<=windowSize)
-        const rows = offset===windowSize ? [] : catalog.search(query,windowSize)
+        const unavailable=tools.filter(tool=>tool.unavailable?.()).map(tool=>tool.id)
+        const rows = offset===windowSize ? [] : catalog.search(query,windowSize,unavailable)
         if (offset<windowSize && rows.length<windowSize)
           rows.push(...localRows(catalog).filter(row=>matchesLocal(row,query)).slice(0,windowSize-rows.length))
         const fetchMatches=rows.slice(offset)
@@ -606,7 +612,7 @@ export function createApp(options) {
         if (importing) return catalog.applyEditorManifest(input.manifest,input.expectedRevision,protectedIds)
         return tool.invoke(input,internal.has(id)?catalog:context)
       }
-      if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],
+      if (mode==='describe') return {...match(row),handler:row.handler,tags:row.tags??[],...readiness(tool),
         ...(jobControl && {controls:jobControls()}),
         ...(tool.id==='catalog.edit' && {description:row.description+' Also apply reviewed manifest enablement.'}),
         inputSchema:structuredClone(tool.id==='catalog.edit'?

@@ -292,15 +292,19 @@ export class Catalog {
     })
   }
 
-  search(query,limit=3) {
+  search(query,limit=3,unavailable=[]) {
     check(text(query,1024) && Number.isSafeInteger(limit) && limit >= 1 && limit <= 100,'INVALID_QUERY')
     const terms = query.match(/[\p{L}\p{N}]+/gu)
     if (!terms) return []
     const match = terms.map(t => '"' + t + '"*').join(' AND ')
+    // Filter by the bound handler before LIMIT so aliases cannot crowd out usable hits.
+    const filter = unavailable.length
+      ? `AND json_extract(changes.body,'$.definition.handler') NOT IN (${unavailable.map(()=>'?').join(',')})`
+      : ''
     return this.#db.prepare(`
       SELECT changes.body FROM discovery JOIN changes ON changes.revision=discovery.revision
-      WHERE discovery MATCH ? ORDER BY bm25(discovery,8,4,1,3), discovery.tool LIMIT ?
-    `).all(match,limit).map(({body}) => project([JSON.parse(body)]))
+      WHERE discovery MATCH ? ${filter} ORDER BY bm25(discovery,8,4,1,3), discovery.tool LIMIT ?
+    `).all(match,...unavailable,limit).map(({body}) => project([JSON.parse(body)]))
   }
 
   #append(change,depth) {
