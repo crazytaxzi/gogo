@@ -82,11 +82,13 @@ function tool(id,title,description,properties,required,action,readOnly=true) {
       if (readOnly) return action(args,context)
       // Write handlers prepare synchronously and return the first mutating step.
       if (creating) perform=action(args,context,id)
-      else perform=['file.stage','file.stage_binary','file.recover'].includes(id)?action(args,context?.nonce):action(args)
+      else perform=id==='file.stage_binary_parts'?action(args,context):
+        ['file.stage','file.stage_binary','file.recover'].includes(id)?action(args,context?.nonce):action(args)
       return perform()
     } catch (err) {
       const code=/^[A-Z][A-Z0-9_]*$/.test(err?.code) ? err.code : 'IO_ERROR'
-      const partRefusal=id==='file.assemble_binary' && (code==='PROTECTED_STATE' || code==='FILE_CHANGED')
+      const partRefusal=['file.assemble_binary','file.stage_binary_parts'].includes(id) &&
+        (code==='PROTECTED_STATE' || code==='FILE_CHANGED')
       if (!readOnly && !perform && (guardCodes.has(code) || partRefusal)) throw new FileGuardRefusal(code)
       fail(code)
     }
@@ -823,9 +825,9 @@ function walk({path,query,limit=50},{protectedPath}={}) {
   return result(false)
 }
 
-function snapshot(name,expected) {
+function snapshot(name,expected,maximum=maxEdit) {
   return file(name,(fd,stat)=>{
-    if (stat.size>maxEdit) fail('FILE_TOO_LARGE')
+    if (stat.size>maximum) fail('FILE_TOO_LARGE')
     const data=bytes(fd,0,stat.size)
     if (data.length!==stat.size || digest(data)!==expected) fail('HASH_MISMATCH')
     return {data,stat}
@@ -847,6 +849,14 @@ function save(name,data) {
   fs.writeFileSync(name,data,{flag:'wx',mode:0o600,flush:true})
 }
 const binding=(path,oldHash,newHash,nonce)=>digest(JSON.stringify([path,oldHash,newHash,nonce]))
+const partsBinding=(path,oldHash,newHash,nonce)=>
+  digest(JSON.stringify([path,oldHash,newHash,nonce,'file.stage_binary_parts']))
+function stageLimit(path,stageId,candidate) {
+  const nonce=stageId.slice(0,32), original=stageId.slice(32,96), tag=stageId.slice(96)
+  if (tag===binding(path,original,candidate,nonce)) return maxEdit
+  if (tag===partsBinding(path,original,candidate,nonce)) return maxAssembly
+  fail('HASH_MISMATCH')
+}
 const location=(path,nonce)=>join(dirname(path),'.twin-'+nonce)
 function stage(args,nonce=random()) {
   const candidate=Buffer.from(args.content)
@@ -1003,28 +1013,56 @@ function stageBinary(args,nonce=random()) {
   return prepareStage(args,nonce,candidate,args.sha256)
 }
 
+function stageBinarySource(path,expected,protectedPath) {
+  let fd
+  try {
+    const {size,verify}=inputSnapshot(path,protectedPath)
+    if (size>maxAssembly) fail('FILE_TOO_LARGE')
+    fd=fs.openSync(path,inputFlags)
+    verify(fs.fstatSync(fd,{bigint:true}))
+    const data=bytes(fd,0,size), after=fs.fstatSync(fd,{bigint:true})
+    verify(after)
+    if (data.length!==size || digest(data)!==expected) fail('HASH_MISMATCH')
+    return {data,verify:()=>verify(after)}
+  } catch (error) { inputFailure(error) }
+  finally { if (fd!==undefined) fs.closeSync(fd) }
+}
+
+function stageBinaryParts(args,{nonce=random(),protectedPath}={}) {
+  const source=stageBinarySource(args.path,args.expectedSha256,protectedPath)
+  const parts=assemblyParts(args,protectedPath)
+  source.verify()
+  const candidate=Buffer.concat(parts,args.size)
+  return prepareStage(args,nonce,candidate,args.sha256,undefined,{
+    limit:maxAssembly,bind:partsBinding,data:source.data,verify:source.verify
+  })
+}
+
 function binaryStageReceipt(path,stageId,expectedSha256,sha256,bytes) {
   const stage=verifiedStage({path,stageId})
   if (stage.entries.length!==2 || stage.original!==expectedSha256 ||
-      stage.candidate!==sha256 || sha256===expectedSha256) fail('OPERATION_UNKNOWN')
+      stage.candidate!==sha256 || stage.bytes!==bytes || sha256===expectedSha256) fail('OPERATION_UNKNOWN')
   return {stageId,expectedSha256,sha256,bytes}
 }
 
-function prepareStage({path,expectedSha256},nonce,candidate,sha256,text) {
-  const {data}=snapshot(path,expectedSha256)
+function prepareStage({path,expectedSha256},nonce,candidate,sha256,text,
+    {limit=maxEdit,bind=binding,data:prepared,verify}={}) {
+  const {data}=prepared===undefined?snapshot(path,expectedSha256,limit):{data:prepared}
   if (sha256===expectedSha256) fail('NO_CHANGE')
   const binary=text===undefined
   const summary=binary?null:diff(decode(data),text)
   const folder=location(path,nonce)
-  const stageId=nonce+expectedSha256+binding(path,expectedSha256,sha256,nonce)
+  const stageId=nonce+expectedSha256+bind(path,expectedSha256,sha256,nonce)
   return ()=>{
+    verify?.()
     fs.mkdirSync(folder,{mode:0o700})
     try {
       save(join(folder,'original'),data)
       save(join(folder,'candidate'),candidate)
+      verify?.()
       if (binary) return binaryStageReceipt(path,stageId,expectedSha256,sha256,candidate.length)
-      snapshot(join(folder,'candidate'),sha256)
-      snapshot(join(folder,'original'),expectedSha256)
+      snapshot(join(folder,'candidate'),sha256,limit)
+      snapshot(join(folder,'original'),expectedSha256,limit)
       return {stageId,expectedSha256,sha256,diff:summary}
     } catch (err) {
       // Preserve failed binary stages for review. A concurrent writer may own an entry.
@@ -1039,29 +1077,29 @@ function prepareStage({path,expectedSha256},nonce,candidate,sha256,text) {
 function heldName(folder,stat,expected) {
   return 'held-'+digest(JSON.stringify([folder,stat.dev,stat.ino,expected]))
 }
-function replacementTarget(path,expected) {
-  const {stat}=snapshot(path,expected)
+function replacementTarget(path,expected,limit=maxEdit) {
+  const {stat}=snapshot(path,expected,limit)
   if (stat.nlink!==1 || (stat.mode & 0o7000) || (process.getuid && stat.uid!==process.getuid()))
     fail('UNSAFE_TARGET')
   fs.accessSync(path,fs.constants.W_OK)
   return stat
 }
-function replace(path,folder,data,expected,next) {
+function replace(path,folder,data,expected,next,limit=maxEdit) {
   const tmp=join(folder,random())
   save(tmp,data)
   try {
-    snapshot(tmp,next)
+    snapshot(tmp,next,limit)
     const probe=join(folder,random())
     fs.linkSync(tmp,probe)
     fs.unlinkSync(probe)
-    const stat=replacementTarget(path,expected)
+    const stat=replacementTarget(path,expected,limit)
     if (process.getuid && stat.gid!==fs.statSync(tmp).gid) fail('UNSAFE_TARGET')
     fs.chmodSync(tmp,stat.mode & 0o777)
     const held=join(folder,'held-'+random())
     // The target is briefly absent. No rename ever replaces a live target.
     fs.renameSync(path,held)
     try {
-      const moved=snapshot(held,expected).stat
+      const moved=snapshot(held,expected,limit).stat
       if (moved.dev!==stat.dev || moved.ino!==stat.ino || moved.mode!==stat.mode ||
           moved.uid!==stat.uid || moved.gid!==stat.gid || moved.nlink!==1) fail('FILE_CHANGED')
       fs.linkSync(tmp,path)
@@ -1074,7 +1112,7 @@ function replace(path,folder,data,expected,next) {
       throw err
     }
     try {
-      snapshot(held,expected)
+      snapshot(held,expected,limit)
       const checked=join(folder,heldName(folder,stat,expected))
       fs.linkSync(held,checked)
       fs.unlinkSync(held)
@@ -1084,23 +1122,23 @@ function replace(path,folder,data,expected,next) {
 function commit({path,stageId,expectedSha256,sha256},undo=false) {
   const nonce=stageId.slice(0,32), original=stageId.slice(32,96)
   const candidate=undo?expectedSha256:sha256
-  if ((!undo && original!==expectedSha256) ||
-      stageId.slice(96)!==binding(path,original,candidate,nonce)) fail('HASH_MISMATCH')
+  if (!undo && original!==expectedSha256) fail('HASH_MISMATCH')
+  const limit=stageLimit(path,stageId,candidate)
   const folder=location(path,nonce)
   if (!fs.lstatSync(folder).isDirectory()) fail('UNSAFE_PATH')
-  const old=snapshot(join(folder,'original'),original).data
-  const edited=snapshot(join(folder,'candidate'),candidate).data
+  const old=snapshot(join(folder,'original'),original,limit).data
+  const edited=snapshot(join(folder,'candidate'),candidate,limit).data
   const next=undo?original:candidate
   // Reject a stale target before creating a temporary file. replace checks again
   // immediately before the move so a concurrent edit is still detected.
-  replacementTarget(path,expectedSha256)
+  replacementTarget(path,expectedSha256,limit)
   return ()=>{
-    replace(path,folder,undo?old:edited,expectedSha256,next)
-    try { snapshot(path,next) }
+    replace(path,folder,undo?old:edited,expectedSha256,next,limit)
+    try { snapshot(path,next,limit) }
     catch {
       try {
-        replace(path,folder,undo?edited:old,next,expectedSha256)
-        snapshot(path,expectedSha256)
+        replace(path,folder,undo?edited:old,next,expectedSha256,limit)
+        snapshot(path,expectedSha256,limit)
       } catch { fail('RECOVERY_REQUIRED') }
       fail('VERIFY_FAILED_RESTORED')
     }
@@ -1117,22 +1155,24 @@ function verifiedStage({path,stageId}) {
   const entries=fs.readdirSync(folder)
   if (!entries.includes('original') || !entries.includes('candidate')) fail('UNSAFE_STAGE')
   const old=join(folder,'original'), edited=join(folder,'candidate')
-  for (const name of [old,edited]) {
-    const stat=fs.lstatSync(name)
-    if (!stat.isFile() || !owned(stat) || stat.nlink!==1 || stat.size>maxEdit) fail('UNSAFE_STAGE')
+  const stats=[old,edited].map(name=>fs.lstatSync(name))
+  for (const stat of stats) {
+    if (!stat.isFile() || !owned(stat) || stat.nlink!==1 || stat.size>maxAssembly) fail('UNSAFE_STAGE')
   }
-  const {data}=snapshot(old,original)
-  const candidate=file(edited,(fd,stat)=>digest(bytes(fd,0,Math.min(stat.size,maxEdit))))
-  if (stageId.slice(96)!==binding(path,original,candidate,nonce)) fail('HASH_MISMATCH')
-  return {folder,entries,old,edited,original,candidate,data}
+  const {data}=snapshot(old,original,maxAssembly)
+  const candidate=file(edited,(fd,stat)=>digest(bytes(fd,0,stat.size)))
+  const limit=stageLimit(path,stageId,candidate)
+  if ((limit===maxEdit && stats.some(stat=>stat.size>maxEdit)) ||
+      (limit===maxAssembly && stats[1].size<maxEdit)) fail('UNSAFE_STAGE')
+  return {folder,entries,old,edited,original,candidate,data,limit,bytes:stats[1].size}
 }
 
 // Read both identities from open descriptors without rounding Windows file IDs.
-function verifyRecoveryLink(proof,path,original) {
+function verifyRecoveryLink(proof,path,original,limit=maxEdit) {
   file(proof,proofFd=>file(path,(targetFd,stat)=>{
     const source=fs.fstatSync(proofFd,{bigint:true}), target=fs.fstatSync(targetFd,{bigint:true})
     if (!source.ino || source.dev!==target.dev || source.ino!==target.ino ||
-        target.nlink!==2n || stat.size>maxEdit) fail('OPERATION_UNKNOWN')
+        target.nlink!==2n || stat.size>limit) fail('OPERATION_UNKNOWN')
     const data=bytes(targetFd,0,stat.size)
     if (data.length!==stat.size || digest(data)!==original) fail('OPERATION_UNKNOWN')
   }))
@@ -1142,12 +1182,12 @@ const recoveryProof=(folder,nonce)=>join(folder,'recovery-'+nonce)
 function recover(args,nonce) {
   const {path}=args
   if (fs.lstatSync(path,{throwIfNoEntry:false})) fail('EEXIST')
-  const {folder,entries,original,candidate,data}=verifiedStage(args)
+  const {folder,entries,original,candidate,data,limit}=verifiedStage(args)
   const pending=entries.filter(name=>/^held-[a-f0-9]{32}$/.test(name))
   if (pending.length!==1) fail('UNSAFE_STAGE')
   const displaced=join(folder,pending[0])
   const stat=fs.lstatSync(displaced)
-  if (!stat.isFile() || stat.nlink!==1 || stat.size>maxEdit || (stat.mode & 0o7000) ||
+  if (!stat.isFile() || stat.nlink!==1 || stat.size>limit || (stat.mode & 0o7000) ||
       (process.getuid && stat.uid!==process.getuid())) fail('UNSAFE_STAGE')
   // Interrupted apply holds original bytes. Interrupted rollback holds candidate bytes.
   const moved=file(displaced,fd=>digest(bytes(fd,0,stat.size)))
@@ -1158,12 +1198,12 @@ function recover(args,nonce) {
     save(tmp,data)
     let linked=false
     try {
-      snapshot(tmp,original)
+      snapshot(tmp,original,limit)
       if (process.getuid && fs.statSync(tmp).gid!==stat.gid) fail('UNSAFE_STAGE')
       fs.chmodSync(tmp,stat.mode & 0o777)
       fs.linkSync(tmp,path)
       linked=true
-      try { verifyRecoveryLink(tmp,path,original) }
+      try { verifyRecoveryLink(tmp,path,original,limit) }
       catch { fail('RECOVERY_REQUIRED') }
     } finally {
       if (!nonce || !linked) fs.unlinkSync(tmp)
@@ -1173,7 +1213,7 @@ function recover(args,nonce) {
 }
 
 function discard(args) {
-  const {folder,entries,old,edited,original,candidate}=verifiedStage(args)
+  const {folder,entries,old,edited,original,candidate,limit}=verifiedStage(args)
   const held=entries.filter(name=>name!=='original' && name!=='candidate')
   if (held.some(name=>!/^held-[a-f0-9]{64}$/.test(name))) fail('UNSAFE_STAGE')
   for (const name of held) {
@@ -1183,7 +1223,7 @@ function discard(args) {
       fail('UNSAFE_STAGE')
     const expected=[original,candidate].find(hash=>heldName(folder,stat,hash)===name)
     if (!expected) fail('UNSAFE_STAGE')
-    snapshot(staged,expected)
+    snapshot(staged,expected,limit)
   }
   return ()=>{
     for (const name of held) fs.unlinkSync(join(folder,name))
@@ -1210,7 +1250,7 @@ export function filePrecondition(id,args) {
     if (id==='file.discard') return {present:true}
     if (id==='file.recover') return {missing:!fs.lstatSync(args.path,{throwIfNoEntry:false}) &&
       stage.entries.some(n=>/^held-[a-f0-9]{32}$/.test(n))}
-    const {stat}=snapshot(args.path,args.expectedSha256)
+    const {stat}=snapshot(args.path,args.expectedSha256,stage.limit)
     return {held:heldName(stage.folder,stat,args.expectedSha256)}
   } catch { return null }
 }
@@ -1219,13 +1259,14 @@ export function filePostcondition(intent) {
   const {handler:id,request:{args},nonce,precondition}=intent
   if (createsFile(id)) return verifyCreation(intent).result
   checkPath(args.path,id==='file.recover' || id==='file.discard')
-  if (id==='file.stage' || id==='file.stage_binary') {
+  if (['file.stage','file.stage_binary','file.stage_binary_parts'].includes(id)) {
     const {path,content,expectedSha256}=args
-    const binary=id==='file.stage_binary'
-    const candidate=binary?binaryCandidate(args):Buffer.from(content)
+    const parts=id==='file.stage_binary_parts', binary=id!=='file.stage'
+    const candidate=parts?undefined:(binary?binaryCandidate(args):Buffer.from(content))
     const sha256=binary?args.sha256:digest(candidate)
-    const stageId=nonce+expectedSha256+binding(path,expectedSha256,sha256,nonce)
-    if (binary) return binaryStageReceipt(path,stageId,expectedSha256,sha256,candidate.length)
+    const bind=parts?partsBinding:binding
+    const stageId=nonce+expectedSha256+bind(path,expectedSha256,sha256,nonce)
+    if (binary) return binaryStageReceipt(path,stageId,expectedSha256,sha256,parts?args.size:candidate.length)
     const stage=verifiedStage({path,stageId})
     if (stage.candidate!==sha256) fail('OPERATION_UNKNOWN')
     return {stageId,expectedSha256,sha256,diff:diff(decode(stage.data),content)}
@@ -1237,15 +1278,15 @@ export function filePostcondition(intent) {
   }
   const stage=verifiedStage(args)
   if (id==='file.recover' && precondition?.missing) {
-    verifyRecoveryLink(recoveryProof(stage.folder,nonce),args.path,stage.original)
+    verifyRecoveryLink(recoveryProof(stage.folder,nonce),args.path,stage.original,stage.limit)
     return {recovered:true,sha256:stage.original,stageReviewRequired:true}
   }
   if (['file.apply','file.rollback'].includes(id) && stage.entries.includes(precondition?.held)) {
     const undo=id==='file.rollback', prior=undo?stage.candidate:stage.original
     const next=undo?stage.original:stage.candidate
     if (args.expectedSha256!==prior || (!undo && args.sha256!==next)) fail('OPERATION_UNKNOWN')
-    snapshot(join(stage.folder,precondition.held),prior)
-    snapshot(args.path,next)
+    snapshot(join(stage.folder,precondition.held),prior,stage.limit)
+    snapshot(args.path,next,stage.limit)
     return {sha256:next,rolledBack:undo}
   }
   fail('OPERATION_UNKNOWN')
@@ -1262,7 +1303,7 @@ export function releaseRecoveryProof(intent) {
     const {args}=intent.request
     checkPath(args.path,false)
     const stage=verifiedStage(args), proof=recoveryProof(stage.folder,intent.nonce)
-    verifyRecoveryLink(proof,args.path,stage.original)
+    verifyRecoveryLink(proof,args.path,stage.original,stage.limit)
     fs.unlinkSync(proof)
   } catch { /* Leave unverified evidence in the retained stage. */ }
 }
@@ -1853,6 +1894,9 @@ export const tools=[
   tool('file.create_binary','Create binary file','Create an absent file in a stable, private directory. Use canonical padded base64 up to 1 MiB decoded. Verify SHA-256. Never replace.',
     {path,contentBase64:string(4*Math.ceil(maxEdit/3),0),sha256:expectedSha256},
     ['path','contentBase64','sha256'],createBinary,false),
+  tool('file.stage_binary_parts','Stage binary replacement from parts','Stage a 1 MiB through 16 MiB replacement for an existing file from verified numbered sibling parts. Verify both hashes and retain all parts.',
+    {path,size:integer(maxAssembly,maxEdit),sha256:expectedSha256,expectedSha256},
+    ['path','size','sha256','expectedSha256'],stageBinaryParts,false),
   tool('file.stage_binary','Stage binary replacement','Stage a replacement for an existing file using canonical padded base64. Limit both files to 1 MiB each. Verify both hashes and return metadata only.',
     {path,contentBase64:string(4*Math.ceil(maxEdit/3),0),expectedSha256,sha256:expectedSha256},
     ['path','contentBase64','expectedSha256','sha256'],stageBinary,false),

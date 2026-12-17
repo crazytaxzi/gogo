@@ -23,6 +23,7 @@ export const nativeContracts=Object.freeze([
   {id:'file.search',readOnly:true,schemaSha256:'87e82e05fbe04f9728b27964a9b28e86c44586daf0c7cee1a134ab1f54f0b6d6'},
   {id:'file.stage',readOnly:false,schemaSha256:'36f722f3e58bb084e0874d2ca51448ef5d3ee835de787f21102ca09ee53a5a2a'},
   {id:'file.stage_binary',readOnly:false,schemaSha256:'64fa8c5ead0bc395bd640461f4ab8c74de337d71283117109b05b508042fb179'},
+  {id:'file.stage_binary_parts',readOnly:false,schemaSha256:'10b6f56dcf289055d971877a1e944756ce1e6871dc7571fdc9814297eb4786d2'},
   {id:'git.head',readOnly:true,schemaSha256:'0d9ee93188df6813f0b19298e5534dbf32600033c5286ad48107244e6a7b1333'},
   {id:'git.status',readOnly:true,schemaSha256:'0d9ee93188df6813f0b19298e5534dbf32600033c5286ad48107244e6a7b1333'},
   {id:'log.read',readOnly:true,schemaSha256:'bde2599a7f8e8d8c2f8a2ec678ca45d9672ba7623d51ecea926baffc8bff4a92'},

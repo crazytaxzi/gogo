@@ -275,6 +275,78 @@ async function transfer(pkg,work) {
   })
 }
 
+async function stageParts(pkg,work) {
+  const root=join(work,'stage-parts'), state=join(root,'state')
+  mkdirSync(state,{recursive:true,mode:0o700})
+  const side={root,state,machine:'Transfer-stage-parts'}
+  const partBytes=1024*1024
+  const candidate=Buffer.alloc(partBytes+83)
+  for (let i=0;i<candidate.length;i++) candidate[i]=(i*29^(i>>>4)^0x5a)&255
+  const original=Buffer.from([0xff,0x00,0x80,0x19,0x01])
+  const path=join(root,'destination.bin'), candidateHash=sha256(candidate), originalHash=sha256(original)
+  writeFileSync(path,original,{flag:'wx'})
+  const stageArgs={path,size:candidate.length,sha256:candidateHash,expectedSha256:originalHash}
+  const parts=[candidate.subarray(0,partBytes),candidate.subarray(partBytes)].map((bytes,index)=>{
+    const path=join(root,`transfer-${candidateHash}-${index}.part`), digest=sha256(bytes)
+    return {bytes,path,id:`stage-part-${index}`,args:{path,sha256:digest,contentBase64:bytes.toString('base64')}}
+  })
+  function check(path,bytes) {
+    const stat=lstatSync(path,{bigint:true})
+    assert(stat.isFile() && stat.nlink===1n && readFileSync(path).equals(bytes))
+    return {dev:stat.dev,ino:stat.ino}
+  }
+  async function deliver(client,part) {
+    assert.deepEqual(await client.run('file.create_binary',part.args,part.id),
+      {created:true,bytes:part.bytes.length,sha256:part.args.sha256})
+    check(part.path,part.bytes)
+  }
+  let stageReceipt, stageClaim, identities
+  await cycle(pkg,side,false,async client=>{
+    await deliver(client,parts[0])
+    assert.equal(lstatSync(parts[1].path,{throwIfNoEntry:false}),undefined)
+    check(path,original)
+  })
+  await cycle(pkg,side,true,async client=>{
+    await deliver(client,parts[1])
+    identities=parts.map(part=>check(part.path,part.bytes))
+    client.drop('file.stage_binary_parts',stageArgs,'stage-parts')
+  })
+  const folders=readdirSync(root).filter(name=>/^\.twin-[a-f0-9]{32}$/.test(name))
+  assert.equal(folders.length,1)
+  const folder=join(root,folders[0])
+  assert(readFileSync(join(folder,'candidate')).equals(candidate))
+  check(path,original)
+  for (const [index,part] of parts.entries()) {
+    assert.deepEqual(check(part.path,part.bytes),identities[index])
+    rmSync(part.path)
+  }
+  await cycle(pkg,side,false,async client=>{
+    stageClaim=await receipt(client,'stage-parts','file.stage_binary_parts',side.machine)
+    stageReceipt=await client.run('file.stage_binary_parts',stageArgs,'stage-parts')
+    assert.match(stageReceipt.stageId,/^[a-f0-9]{160}$/)
+    assert.deepEqual(stageReceipt,{stageId:stageReceipt.stageId,expectedSha256:originalHash,
+      sha256:candidateHash,bytes:candidate.length})
+    assert(parts.every(part=>lstatSync(part.path,{throwIfNoEntry:false})===undefined))
+    assert.deepEqual(await client.run('file.apply',{path,stageId:stageReceipt.stageId,
+      expectedSha256:originalHash,sha256:candidateHash},'stage-parts-apply'),
+      {sha256:candidateHash,rolledBack:false})
+    check(path,candidate)
+    assert.deepEqual(await client.run('file.rollback',{path,stageId:stageReceipt.stageId,
+      expectedSha256:candidateHash},'stage-parts-rollback'),{sha256:originalHash,rolledBack:true})
+    check(path,original)
+    assert.deepEqual(await client.run('file.discard',{path,stageId:stageReceipt.stageId},'stage-parts-discard'),
+      {discarded:true})
+    assert.equal(lstatSync(folder,{throwIfNoEntry:false}),undefined)
+  })
+  await cycle(pkg,side,true,async client=>{
+    assert.deepEqual(await receipt(client,'stage-parts','file.stage_binary_parts',side.machine),stageClaim)
+    assert.deepEqual(await client.run('file.stage_binary_parts',stageArgs,'stage-parts'),stageReceipt)
+    check(path,original)
+    assert(parts.every(part=>lstatSync(part.path,{throwIfNoEntry:false})===undefined))
+    assert.equal(lstatSync(folder,{throwIfNoEntry:false}),undefined)
+  })
+}
+
 async function assemble(pkg,work) {
   const root=join(work,'assembly'), state=join(root,'state')
   mkdirSync(state,{recursive:true,mode:0o700})
@@ -364,6 +436,7 @@ try {
   const work=mkdtempSync(join(parent,'transfer-'))
   try {
     await transfer(pkg,work)
+    await stageParts(pkg,work)
     await assemble(pkg,work)
   }
   finally { rmSync(work,{recursive:true,force:true,maxRetries:5,retryDelay:100}) }

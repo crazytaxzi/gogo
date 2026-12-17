@@ -12,7 +12,7 @@ A missing, substituted or differently configured witness cannot initialize a fre
 
 ## Transfer bytes between local workers
 
-Connect directly to the source and destination workers in separate [MCP sessions](INTERFACES.md#profiles-and-addressing). Run `host.file.hash` and `host.file.read` on the source. Run `host.file.stage_binary` and any follow-up write on the destination using that installation's machine ID as `target`. The client carries the bytes between sessions. If the destination already has an owner definition or deletion named `file.stage_binary`, it keeps that catalog entry on upgrade. Describe the reference to confirm the handler. If needed, bind `file.stage_binary` to a new name in the [local toolbox](Toolbox.md).
+Connect directly to the source and destination workers in separate [MCP sessions](INTERFACES.md#profiles-and-addressing). Run `host.file.hash` and `host.file.read` on the source. Run `host.file.stage_binary` for candidates up to 1 MiB, or `host.file.stage_binary_parts` for candidates from 1 MiB through 16 MiB, then run any follow-up write on the destination using that installation's machine ID as `target`. The client carries the bytes between sessions. If the destination already has an owner definition or deletion named `file.stage_binary`, it keeps that catalog entry on upgrade. Describe the reference to confirm the handler. If needed, bind `file.stage_binary` to a new name in the [local toolbox](Toolbox.md).
 
 Choose an existing, writable regular file as the destination. Use an absolute local path without symlinks, protected state or reserved `.twin-` components. Both the original and candidate may be empty and are limited to 1,048,576 bytes each. Applying requires a single-link destination, permission to create sibling files and a filesystem that supports hard links. The path is briefly absent during replacement, so pause other writers and any readers that require continuous access. The workflow replaces file contents and takes an existing destination as a prerequisite.
 
@@ -22,6 +22,14 @@ Choose an existing, writable regular file as the destination. Use an absolute lo
 4. Hash the destination with `host.file.hash`. Pass the destination `path`, its digest as `expectedSha256`, the verified source digest as `sha256` and `contentBase64` to `host.file.stage_binary`. The stage retains copies of the original and candidate in a sibling directory. The reply and retained outcome contain only `stageId`, `expectedSha256`, `sha256` and the decoded length `bytes`. The write witness encrypts the canonical request, including `contentBase64`. Protect the source pages, staged files and client buffers as you would the original files.
 
 `INVALID_INPUT` indicates invalid arguments or a noncanonical encoding. `FILE_TOO_LARGE` indicates that the original or the decoded candidate exceeds the byte limit. On `HASH_MISMATCH`, review the source buffer and destination before proceeding. `NO_CHANGE` means the destination already has the candidate's digest. After a recorded refusal, use a new operation ID for a new request.
+
+### Stage a larger existing binary from verified parts
+
+For a verified candidate from 1,048,576 through 16,777,216 bytes, split it into sibling files beside the existing destination. Name them `transfer-{sha256}-{index}.part`, where `sha256` is the complete candidate digest and `index` starts at zero. Each part is exactly 1,048,576 bytes except the final part. Create each absent part with `file.create_binary`, or place it through another reviewed local process, then verify its digest and identity.
+
+Call `host.file.stage_binary_parts` with the destination `path`, complete candidate `size` and `sha256`, and the destination digest as `expectedSha256`. The handler rechecks every part through stable descriptors, rechecks earlier parts after later reads, verifies the complete digest, and confirms the destination identity before retaining `original` and `candidate` in the ordinary sibling stage. Staging never changes the destination and never removes a part. The returned receipt has the same `stageId`, `expectedSha256`, `sha256` and `bytes` fields as `file.stage_binary`; use the existing apply, rollback, recover and discard tools.
+
+Keep the parts until the stage operation has a settled durable receipt. An identical retry under that operation ID replays the receipt after a worker restart without reading the parts, even if they have since been removed. A new operation ID always performs fresh part and destination checks.
 
 ### Disposable example
 

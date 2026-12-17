@@ -8,10 +8,11 @@ const reject=rows=>assert.throws(()=>assertNativeContracts(rows),{message:'NATIV
 const rows=()=>tools.map(({id,handler,readOnly,inputSchema})=>({id,handler,readOnly,inputSchema:structuredClone(inputSchema)}))
 
 test('the reviewed registry pins each native handler exactly once',()=>{
-  assert.equal(nativeContracts.length,33)
-  assert.equal(new Set(nativeContracts.map(pin=>pin.id)).size,33)
+  assert.equal(nativeContracts.length,34)
+  assert.equal(new Set(nativeContracts.map(pin=>pin.id)).size,34)
   assert.deepEqual(nativeContracts.filter(pin=>!pin.readOnly).map(pin=>pin.id).sort(),[
     'file.apply','file.assemble_binary','file.create_binary','file.discard','file.recover','file.rollback','file.stage','file.stage_binary',
+    'file.stage_binary_parts',
     'process.stop'
   ])
   assert.ok(Object.isFrozen(nativeContracts))
@@ -79,6 +80,7 @@ test('every native handler rejects mode changes and both schema broadening and n
 test('nested schema limits, descriptions and array order are part of the contract',()=>{
   for (const [id,change] of [
     ['file.create_binary',schema=>schema.properties.contentBase64.maxLength++],
+    ['file.stage_binary_parts',schema=>schema.properties.size.minimum--],
     ['file.read',schema=>schema.properties.encoding.enum.reverse()],
     ['file.apply',schema=>schema.required.reverse()],
     ['file.find',schema=>delete schema.properties.query],
