@@ -415,11 +415,25 @@ for (const damage of ['missing candidate','changed candidate','changed original'
     checkBinaryPrivacy(options)
   })
 
-function createCrashFixture(t) {
+const partSize=1024*1024
+const assemblyCandidate=Buffer.concat([Buffer.alloc(partSize,0xa5),binaryCandidate])
+
+function createCrashFixture(t,kind) {
   const f=fixture(t)
-  const path=join(f.root,'new.bin'), sha256=binaryDigest(binaryCandidate)
-  const req=request('file.create_binary',{path,contentBase64:binaryCandidate.toString('base64'),sha256},'create')
-  const expected={created:true,sha256,bytes:binaryCandidate.length}
+  const candidate=kind==='assembly'?assemblyCandidate:binaryCandidate
+  const path=join(f.root,'new.bin'), sha256=binaryDigest(candidate)
+  const parts=[]
+  if (kind==='assembly') {
+    for (let offset=0;offset<candidate.length;offset+=partSize) {
+      const part=join(f.root,'transfer-'+sha256+'-'+parts.length+'.part')
+      writeFileSync(part,candidate.subarray(offset,offset+partSize),{flag:'wx',mode:0o600})
+      parts.push(part)
+    }
+  }
+  const req=kind==='assembly'
+    ? request('file.assemble_binary',{path,size:candidate.length,sha256},'assemble')
+    : request('file.create_binary',{path,contentBase64:candidate.toString('base64'),sha256},'create')
+  const expected={created:true,sha256,bytes:candidate.length}
   const status=app=>app.dispatch('capabilities.read',{ref:'host.operation.status',args:{operationId:req.operationId}})
   function proof() {
     const names=stageFolders(f.root)
@@ -427,7 +441,7 @@ function createCrashFixture(t) {
     assert.match(names[0],/^\.twin-create-[a-f0-9]{64}$/)
     return join(f.root,names[0])
   }
-  return {...f,path,req,expected,status,proof}
+  return {...f,path,req,expected,status,proof,candidate,parts}
 }
 
 // Exit before the exclusive link or after the witness seals, before proof cleanup.
@@ -454,22 +468,36 @@ function interruptCreate({options,req},beforeLink) {
   assert.equal(child.status,beforeLink?78:79,'worker did not reach the requested create boundary')
 }
 
-test('binary create replays the verified link once and never recreates a deleted destination',async t=>{
-  const {root,options,open,path,req,expected,status,proof}=createCrashFixture(t)
+for (const kind of ['create','assembly']) test(
+  'binary '+kind+' replays the verified link once and never recreates a deleted destination',async t=>{
+  const {root,options,open,path,req,expected,status,proof,parts}=createCrashFixture(t,kind)
   crashAfterProvider(options,req)
   checkBinaryPrivacy(options)
   const linked=binaryEvidence(path)
   assert.equal(linked.digest,expected.sha256)
   assert.equal(linked.nlink,2n)
   assert.deepEqual(binaryEvidence(proof()),linked)
+  // After publication, only the claim and linked file can prove the effect.
+  for (const part of parts) fs.unlinkSync(part)
+  let partReads=0
+  if (parts.length) for (const method of ['openSync','readFileSync','lstatSync']) {
+    const original=fs[method]
+    t.mock.method(fs,method,(file,...args)=>{
+      if (parts.includes(file)) partReads++
+      return original(file,...args)
+    })
+  }
   const app=open()
-  assert.equal((await status(app)).state,'UNKNOWN')
+  const pending=await status(app)
+  assert.equal(pending.state,'UNKNOWN')
+  assert.equal(pending.tool,req.ref.slice('host.'.length))
   await assert.rejects(run(app,{...req,args:{...req.args,path:path+'.other'}}),{code:'OPERATION_CONFLICT'})
   assert.deepEqual(binaryEvidence(proof()),linked)
   assert.deepEqual(await run(app,req),expected)
   assert.equal((await status(app)).state,'COMPLETED')
   assert.deepEqual(stageFolders(root),[])
   assert.deepEqual(binaryEvidence(path),{...linked,nlink:1n})
+  assert.ok(parts.every(part=>!existsSync(part)))
   await app.close()
   writeFileSync(path,'owner edit')
   const edited=binaryEvidence(path), restarted=open()
@@ -479,16 +507,17 @@ test('binary create replays the verified link once and never recreates a deleted
   assert.deepEqual(await run(restarted,req),expected)
   assert.equal(existsSync(path),false)
   assert.deepEqual(stageFolders(root),[])
+  assert.equal(partReads,0,'replay consulted source parts')
   await restarted.close()
   checkBinaryPrivacy(options)
 })
 
-function substituteLinkedPair(root,path,sibling) {
+function substituteLinkedPair(root,path,sibling,candidate) {
   const original=binaryEvidence(path)
   // Keep the original inode allocated while another owner creates two new links.
   renameSync(path,join(root,'prior.bin'))
   renameSync(sibling,join(root,'prior.link'))
-  writeFileSync(path,binaryCandidate,{flag:'wx',mode:0o600})
+  writeFileSync(path,candidate,{flag:'wx',mode:0o600})
   fs.linkSync(path,sibling)
   const replacement=binaryEvidence(path)
   assert.notEqual(replacement.ino,original.ino)
@@ -497,10 +526,13 @@ function substituteLinkedPair(root,path,sibling) {
   assert.deepEqual(binaryEvidence(sibling),replacement)
 }
 
-for (const damage of ['competing creator','missing proof','wrong nonce','owner edit','unrelated identical proof',
-  'missing target','substituted linked pair'])
-  test('binary create remains unknown after a crash with '+damage,async t=>{
-    const f=createCrashFixture(t)
+for (const [kind,damages] of [
+  ['create',['competing creator','missing proof','wrong nonce','owner edit','unrelated identical proof',
+    'missing target','substituted linked pair']],
+  ['assembly',['missing proof','wrong nonce','owner edit','substituted linked pair']]
+]) for (const damage of damages)
+  test('binary '+kind+' remains unknown after a crash with '+damage,async t=>{
+    const f=createCrashFixture(t,kind)
     const {root,options,open,path,req,status,proof}=f
     if (damage==='competing creator') interruptCreate(f,true)
     else crashAfterProvider(options,req)
@@ -508,9 +540,9 @@ for (const damage of ['competing creator','missing proof','wrong nonce','owner e
     if (damage==='competing creator') writeFileSync(path,binaryCandidate,{flag:'wx'})
     if (damage==='missing proof') fs.unlinkSync(sibling)
     if (damage==='wrong nonce') renameSync(sibling,sibling.slice(0,-1)+(sibling.endsWith('0')?'1':'0'))
-    if (damage==='owner edit') writeFileSync(path,Buffer.alloc(binaryCandidate.length))
+    if (damage==='owner edit') writeFileSync(path,Buffer.alloc(f.candidate.length))
     if (damage==='missing target') fs.unlinkSync(path)
-    if (damage==='substituted linked pair') substituteLinkedPair(root,path,sibling)
+    if (damage==='substituted linked pair') substituteLinkedPair(root,path,sibling,f.candidate)
     if (damage==='unrelated identical proof') {
       // Both inodes have the right bytes and link count. Only their identities differ.
       renameSync(sibling,join(root,'original.link'))
@@ -532,11 +564,15 @@ for (const damage of ['competing creator','missing proof','wrong nonce','owner e
     checkBinaryPrivacy(options)
   })
 
-for (const change of ['intact link','replaced proof','owner edit','substituted linked pair'])
-  test('binary create after seal authenticates cleanup with '+change,async t=>{
-    const f=createCrashFixture(t)
+for (const [kind,changes] of [
+  ['create',['intact link','replaced proof','owner edit','substituted linked pair']],
+  ['assembly',['intact link','substituted linked pair']]
+]) for (const change of changes)
+  test('binary '+kind+' after seal authenticates cleanup with '+change,async t=>{
+    const f=createCrashFixture(t,kind)
     const {root,options,open,path,req,expected,status,proof}=f
     interruptCreate(f,false)
+    for (const part of f.parts) fs.unlinkSync(part)
     const sibling=proof()
     assert.equal(binaryEvidence(path).nlink,2n)
     assert.deepEqual(binaryEvidence(path),binaryEvidence(sibling))
@@ -545,7 +581,7 @@ for (const change of ['intact link','replaced proof','owner edit','substituted l
       writeFileSync(sibling,binaryCandidate,{flag:'wx',mode:0o600})
     }
     if (change==='owner edit') writeFileSync(path,'owner edit')
-    if (change==='substituted linked pair') substituteLinkedPair(root,path,sibling)
+    if (change==='substituted linked pair') substituteLinkedPair(root,path,sibling,f.candidate)
     const target=binaryEvidence(path), retained=binaryEvidence(sibling)
     const app=open()
     assert.deepEqual(await run(app,req),expected)
@@ -561,3 +597,24 @@ for (const change of ['intact link','replaced proof','owner edit','substituted l
     await app.close()
     checkBinaryPrivacy(options)
   })
+
+test('binary assembly preflight refusal survives repair and a fresh claim can publish',async t=>{
+  const {root,open,path,req,parts,expected,status}=createCrashFixture(t,'assembly')
+  const last=parts.at(-1)
+  writeFileSync(last,Buffer.alloc(binaryCandidate.length))
+  const app=open()
+  await assert.rejects(run(app,req),{code:'HASH_MISMATCH'})
+  assert.equal((await status(app)).declined,'HASH_MISMATCH')
+  assert.equal(existsSync(path),false)
+  assert.deepEqual(stageFolders(root),[])
+  await app.close()
+  writeFileSync(last,binaryCandidate)
+  const intact=parts.map(binaryEvidence)
+  const restarted=open()
+  await assert.rejects(run(restarted,req),{code:'HASH_MISMATCH'})
+  assert.equal(existsSync(path),false)
+  assert.deepEqual(await run(restarted,{...req,operationId:'repaired'}),expected)
+  assert.equal(binaryEvidence(path).digest,expected.sha256)
+  assert.deepEqual(parts.map(binaryEvidence),intact)
+  assert.deepEqual(stageFolders(root),[])
+})

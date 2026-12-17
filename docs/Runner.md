@@ -25,7 +25,7 @@ To check an existing Windows package from the checkout root, pass the executable
 node ./scripts/Verify-Inventory.mjs 'C:\path\to\package\Sentionce.Service.exe'
 ```
 
-The verifier reports `nativeContracts: 31` for each profile in its JSON summary. The required stage covers the pinned metadata for the 31 native handlers and the read-only behavior exercised by the inventory probes. It observes point-in-time process and service detail under the runner account. Installed-service identity, process and service controls, and release qualification have separate requirements in the [native contract checklist](NativeContracts.md).
+The verifier reports `nativeContracts: 32` for each profile in its JSON summary. The required stage covers the pinned metadata for the 32 native handlers and the read-only behavior exercised by the inventory probes. It observes point-in-time process and service detail under the runner account. Installed-service identity, process and service controls, and release qualification have separate requirements in the [native contract checklist](NativeContracts.md).
 
 ### Packaged transfer
 
@@ -36,6 +36,8 @@ node ./scripts/Verify-Transfer.mjs 'C:\path\to\package\Sentionce.Service.exe'
 ```
 
 The verifier checks that the service executable and its adjacent `runtime/node.exe` are Windows PE images. It starts the adjacent `src/main.mjs` with the packaged Node runtime over stdio. It exercises both MCP profiles with distinct machine IDs, isolated state directories, disposable binary files and an existing destination. It checks the resumed source read and reconstructed digest, lost stage and apply replies across worker restarts, rollback, discard and late retries. A standalone run uses a private `refuse/transfer-*` directory relative to the checkout and removes it afterward. The result covers packaged stdio replacement with isolated workers. Installed-service and physical-peer transfers require separate verification.
+
+The inventory gate checks the multipart assembly handler's schema and write mode. The source test suite exercises multipart creation using disposable fixtures. The packaged transfer stage above covers staged replacement of an existing file. See [Assemble a new binary file from verified parts](WriteSafety.md#assemble-a-new-binary-file-from-verified-parts) for the local creation workflow and its limits.
 
 ## Running the public workflow
 

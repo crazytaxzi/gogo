@@ -243,7 +243,7 @@ if (process.platform !== 'win32' || process.arch !== 'x64' || count !== 1) proce
     Assert-Runner ($inventory.ExitCode -eq 0 -and $inventory.Stdout.Length -le 4096 -and
         [Text.Encoding]::UTF8.GetByteCount($inventory.Stdout) -le 4096 -and
         $inventory.Stdout -cmatch '\A\{[^\r\n]*\}(?:\r?\n)?\z') $inventoryFailure
-    $expectedNativeCount = 31
+    $expectedNativeCount = 32
     $expectedProfiles = @('standard', 'compact')
     $seenProfiles = @()
     $inventoryDocument = $null

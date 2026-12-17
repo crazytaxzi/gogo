@@ -10,6 +10,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { crc32, inflateSync } from 'node:zlib'
 
 const maxEdit = 1024 * 1024
+const maxAssembly = 16 * maxEdit
 const digest = data => createHash('sha256').update(data).digest('hex')
 const random = () => randomBytes(16).toString('hex')
 function fail(code) { throw Object.assign(new Error(code), {code}) }
@@ -73,17 +74,18 @@ function tool(id,title,description,properties,required,action,readOnly=true) {
   return {id,title,description,handler:id,inputSchema,readOnly,async invoke(args,context) {
     let perform
     try {
-      const creating=id==='file.create_binary'
+      const creating=createsFile(id)
       if (creating && typeof args?.path==='string') checkCreateName(args.path)
       validate(args,inputSchema,creating || id==='file.discard' || id==='file.recover')
       if (readOnly) return action(args,context)
       // Write handlers prepare synchronously and return the first mutating step.
-      if (creating) perform=action(args,context)
+      if (creating) perform=action(args,context,id)
       else perform=['file.stage','file.stage_binary','file.recover'].includes(id)?action(args,context?.nonce):action(args)
       return perform()
     } catch (err) {
       const code=/^[A-Z][A-Z0-9_]*$/.test(err?.code) ? err.code : 'IO_ERROR'
-      if (!readOnly && !perform && guardCodes.has(code)) throw new FileGuardRefusal(code)
+      const partRefusal=id==='file.assemble_binary' && (code==='PROTECTED_STATE' || code==='FILE_CHANGED')
+      if (!readOnly && !perform && (guardCodes.has(code) || partRefusal)) throw new FileGuardRefusal(code)
       fail(code)
     }
   }}
@@ -524,15 +526,20 @@ function gitStatus({path},{protectedPath}={}) {
 
 const inputFlags=fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW??0) | (fs.constants.O_NONBLOCK??0)
 
-function inputSnapshot(path,protectedPath) {
+function inputSnapshot(path,protectedPath,partLength) {
   const before=fs.lstatSync(path,{bigint:true})
   if (before.isSymbolicLink()) fail('UNSAFE_PATH')
   if (!before.isFile()) fail('NOT_FILE')
   if (protectedPath?.(path)) fail('PROTECTED_STATE')
+  if (partLength!==undefined) {
+    if (!before.ino || before.nlink!==1n || (process.getuid && before.uid!==BigInt(process.getuid()))) fail('UNSAFE_PATH')
+    if (before.size!==BigInt(partLength)) fail('HASH_MISMATCH')
+  }
   const size=Number(before.size)
   if (!Number.isSafeInteger(size) || size<0) fail('FILE_TOO_LARGE')
   const same=stat=>stat?.isFile() && stat.dev===before.dev && stat.ino===before.ino &&
-    stat.size===before.size && stat.mtimeNs===before.mtimeNs && stat.ctimeNs===before.ctimeNs
+    stat.size===before.size && stat.mtimeNs===before.mtimeNs && stat.ctimeNs===before.ctimeNs &&
+    (partLength===undefined || (stat.nlink===1n && stat.uid===before.uid))
   return {size,verify(opened) {
     checkPath(path,true)
     if (protectedPath?.(path)) fail('PROTECTED_STATE')
@@ -798,6 +805,39 @@ function binaryCandidate({contentBase64,sha256}) {
   return candidate
 }
 
+export function createsFile(id) {
+  return id==='file.create_binary' || id==='file.assemble_binary'
+}
+
+// Read each derived part once before any write. Keep the verified buffers for
+// publication rather than reopening mutable inputs or concatenating a second copy.
+function assemblyParts({path,sha256,size},protectedPath) {
+  const parts=[], recheck=[], hasher=createHash('sha256')
+  for (let i=0,remaining=size;remaining>0;i++,remaining-=maxEdit) {
+    const name=join(dirname(path),'transfer-'+sha256+'-'+i+'.part')
+    checkPath(name,true)
+    const length=Math.min(maxEdit,remaining)
+    const {verify}=inputSnapshot(name,protectedPath,length)
+    let fd
+    try {
+      fd=fs.openSync(name,inputFlags)
+      verify(fs.fstatSync(fd,{bigint:true}))
+      const part=bytes(fd,0,length)
+      const after=fs.fstatSync(fd,{bigint:true})
+      verify(after)
+      recheck.push(()=>verify(after))
+      if (part.length!==length) fail('FILE_CHANGED')
+      hasher.update(part)
+      parts.push(part)
+    } catch (error) { inputFailure(error) }
+    finally { if (fd!==undefined) fs.closeSync(fd) }
+  }
+  // Earlier parts may have changed while a subsequent part was being read.
+  for (const verify of recheck) verify()
+  if (hasher.digest('hex')!==sha256) fail('HASH_MISMATCH')
+  return parts
+}
+
 // Reject device and alias syntax before even consulting the protected-file list.
 export function checkCreateName(name) {
   if (!isAbsolute(name) || name.includes('\0') || normalize(name)!==name || /^[/\\]{2}/.test(name) ||
@@ -822,64 +862,80 @@ function createParent(path) {
 
 // Keep the nonce secret. A replacement pair with identical bytes and its own
 // two hardlinks cannot supply the proof name for the original file identity.
-function creationProof({path,sha256},nonce,parent,stat) {
+function creationProof({path,sha256,size},nonce,parent,stat) {
   if (typeof nonce!=='string' || !/^[a-f0-9]{32}$/.test(nonce)) fail('INVALID_INPUT')
   const identity=stat?[stat.dev,stat.ino,stat.birthtimeNs].join(':'):null
-  const tag=digest(JSON.stringify([nonce,parent,path,sha256,identity]))
+  const binding=[nonce,parent,path,sha256,identity]
+  // Preserve the existing one-part proof format for pending claims.
+  if (size!==undefined) binding.push('file.assemble_binary',size)
+  const tag=digest(JSON.stringify(binding))
   return join(dirname(path),(stat?'.twin-create-':'.twin-pending-')+tag)
 }
 
-function checkCreation(fd,args,parent,...names) {
+function checkCreation(fd,args,parent,size,...names) {
   const {path,sha256}=args
   const stat=fs.fstatSync(fd,{bigint:true})
-  if (!stat.isFile() || !stat.ino || stat.size>BigInt(maxEdit) || stat.nlink!==BigInt(names.length) ||
+  if (!stat.isFile() || !stat.ino || stat.size!==BigInt(size) || stat.nlink!==BigInt(names.length) ||
       (process.getuid && (stat.uid!==BigInt(process.getuid()) || (stat.mode&0o7077n)))) fail('OPERATION_UNKNOWN')
-  const data=bytes(fd,0,Number(stat.size))
-  if (data.length!==Number(stat.size) || digest(data)!==sha256 || createParent(path)!==parent)
-    fail('OPERATION_UNKNOWN')
+  const hasher=createHash('sha256'), buffer=Buffer.allocUnsafe(Math.min(maxEdit,size))
+  for (let offset=0;offset<size;) {
+    const length=Math.min(buffer.length,size-offset)
+    const count=fs.readSync(fd,buffer,0,length,offset)
+    if (!Number.isInteger(count) || count<=0 || count>length) fail('OPERATION_UNKNOWN')
+    hasher.update(buffer.subarray(0,count))
+    offset+=count
+  }
+  if (hasher.digest('hex')!==sha256 || createParent(path)!==parent) fail('OPERATION_UNKNOWN')
   for (const name of names) {
     const named=fs.lstatSync(name,{bigint:true})
     if (!named.isFile() || named.dev!==stat.dev || named.ino!==stat.ino || named.nlink!==stat.nlink ||
         named.size!==stat.size || named.ctimeNs!==stat.ctimeNs || named.mtimeNs!==stat.mtimeNs)
       fail('OPERATION_UNKNOWN')
   }
-  return {created:true,sha256,bytes:data.length}
+  return {created:true,sha256,bytes:size}
 }
 
-function createBinary(args,{nonce,precondition}={}) {
+function createBinary(args,{nonce,precondition,protectedPath}={},handler) {
   const {path}=args, parent=createParent(path)
   const existing=fs.lstatSync(path,{throwIfNoEntry:false})
   if (existing) fail(existing.isSymbolicLink()?'UNSAFE_PATH':'EEXIST')
   if (precondition!==undefined && precondition?.parent!==parent) fail('UNSAFE_PATH')
-  const data=binaryCandidate(args), pending=creationProof(args,nonce,parent)
+  const assembling=handler==='file.assemble_binary'
+  const parts=assembling?assemblyParts(args,protectedPath):[binaryCandidate(args)]
+  const size=assembling?args.size:parts[0].length
+  if (assembling && createParent(path)!==parent) fail('FILE_CHANGED')
+  const pending=creationProof(args,nonce,parent)
   return ()=>{
     // Keep the original descriptor open across publication. An ambiguous failure
     // preserves evidence, never removes a competing destination or repeats a link.
     const fd=fs.openSync(pending,'wx+',0o600)
     try {
-      fs.writeFileSync(fd,data)
+      for (const part of parts) fs.writeFileSync(fd,part)
       fs.fsyncSync(fd)
-      checkCreation(fd,args,parent,pending)
+      checkCreation(fd,args,parent,size,pending)
       // Promote only with exclusive links. A rename could replace another file.
       const proof=creationProof(args,nonce,parent,fs.fstatSync(fd,{bigint:true}))
       fs.linkSync(pending,proof)
-      checkCreation(fd,args,parent,pending,proof)
+      checkCreation(fd,args,parent,size,pending,proof)
       fs.unlinkSync(pending)
-      checkCreation(fd,args,parent,proof)
+      checkCreation(fd,args,parent,size,proof)
       fs.linkSync(proof,path)
-      return checkCreation(fd,args,parent,proof,path)
+      return checkCreation(fd,args,parent,size,proof,path)
     } finally { fs.closeSync(fd) }
   }
 }
 
-function verifyCreation({request:{args},nonce,precondition}) {
+function verifyCreation({handler,request:{args},nonce,precondition}) {
   const parent=createParent(args.path)
   if (precondition?.parent!==parent) fail('OPERATION_UNKNOWN')
-  binaryCandidate(args)
+  // Source parts are deliberately irrelevant after publication.
+  const size=handler==='file.assemble_binary'?args.size:binaryCandidate(args).length
+  if (handler==='file.assemble_binary' && (!Number.isSafeInteger(size) || size<=maxEdit || size>maxAssembly))
+    fail('OPERATION_UNKNOWN')
   const proof=creationProof(args,nonce,parent,fs.lstatSync(args.path,{bigint:true}))
   const result=file(proof,fd=>{
     if (creationProof(args,nonce,parent,fs.fstatSync(fd,{bigint:true}))!==proof) fail('OPERATION_UNKNOWN')
-    return checkCreation(fd,args,parent,proof,args.path)
+    return checkCreation(fd,args,parent,size,proof,args.path)
   })
   return {proof,result}
 }
@@ -1083,7 +1139,7 @@ function discard(args) {
 // Capture only evidence needed to distinguish the intended transition from a
 // preexisting final state. No action is retried by these observers.
 export function filePrecondition(id,args) {
-  if (id==='file.create_binary') {
+  if (createsFile(id)) {
     try {
       const parent=createParent(args.path)
       return fs.lstatSync(args.path,{throwIfNoEntry:false})?null:{parent}
@@ -1103,7 +1159,7 @@ export function filePrecondition(id,args) {
 
 export function filePostcondition(intent) {
   const {handler:id,request:{args},nonce,precondition}=intent
-  if (id==='file.create_binary') return verifyCreation(intent).result
+  if (createsFile(id)) return verifyCreation(intent).result
   checkPath(args.path,id==='file.recover' || id==='file.discard')
   if (id==='file.stage' || id==='file.stage_binary') {
     const {path,content,expectedSha256}=args
@@ -1140,7 +1196,7 @@ export function filePostcondition(intent) {
 // The outcome is already durable. A changed target or stage requires manual review.
 export function releaseRecoveryProof(intent) {
   try {
-    if (intent?.handler==='file.create_binary') {
+    if (createsFile(intent?.handler)) {
       fs.unlinkSync(verifyCreation(intent).proof)
       return
     }
@@ -1711,6 +1767,9 @@ export const tools=[
   tool('directory.list','List directory','List up to 100 immediate entries.',{path,limit},['path'],walk),
   tool('file.search','Search filenames','Find names containing query recursively, scanning up to 4096 entries.',
     {path,query:string(256),limit},['path','query'],walk),
+  tool('file.assemble_binary','Assemble binary file','Create an absent file over 1 MiB and up to 16 MiB from numbered sibling parts in a stable private directory. Verify SHA-256 and retain all parts.',
+    {path,size:integer(maxAssembly,maxEdit+1),sha256:expectedSha256},
+    ['path','size','sha256'],createBinary,false),
   tool('file.create_binary','Create binary file','Create an absent file in a stable, private directory. Use canonical padded base64 up to 1 MiB decoded. Verify SHA-256. Never replace.',
     {path,contentBase64:string(4*Math.ceil(maxEdit/3),0),sha256:expectedSha256},
     ['path','contentBase64','sha256'],createBinary,false),

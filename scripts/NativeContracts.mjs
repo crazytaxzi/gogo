@@ -11,6 +11,7 @@ export const nativeContracts=Object.freeze([
   {id:'event.application',readOnly:true,schemaSha256:'bdbf6d2c11694881d6ce3e19e73e94435d2e75ee2fa32441045ce96bd67f6960'},
   {id:'event.system',readOnly:true,schemaSha256:'bdbf6d2c11694881d6ce3e19e73e94435d2e75ee2fa32441045ce96bd67f6960'},
   {id:'file.apply',readOnly:false,schemaSha256:'5864776051bb768f606aac3b10f8935b83e167347fb163f055594220b8bf04d8'},
+  {id:'file.assemble_binary',readOnly:false,schemaSha256:'9dc904251dc6467a185412677e146f105a42e1408d096475fb0b92ea93b8c002'},
   {id:'file.create_binary',readOnly:false,schemaSha256:'0f0db402d9408a7e07a1e0c1e27629d32b212dd6e271c5de1b103078b59d87f7'},
   {id:'file.discard',readOnly:false,schemaSha256:'635322b1cc4a2dae6171f2af8419c38660c6cc9eea90015909708d96558bf766'},
   {id:'file.find',readOnly:true,schemaSha256:'b5ba950cb4c1d91df508939458253e44bf7adaab44167ecb33013c68bcdfe263'},

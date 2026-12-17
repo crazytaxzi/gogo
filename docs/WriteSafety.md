@@ -100,6 +100,44 @@ For `EEXIST`, inspect the existing destination before choosing a new absent path
 
 If the reply disappears, check `host.operation.status` and retry the identical request under the same operation ID on the same installation. The encrypted witness binds the request and a nonce before publication. Unsealed creation can be reconciled only from a matching sibling proof, hard-link identity and verified bytes. After sealing the outcome, cleanup removes a proof only if it still matches the claim and target. For `OPERATION_UNKNOWN`, preserve the file, witness and proof and stop writing on that installation pending reconciliation. A matching target digest alone is insufficient to infer that the original operation created the file.
 
+## Assemble a new binary file from verified parts
+
+Use `host.file.assemble_binary` to create an absent destination from 1,048,577 to 16,777,216 bytes (over 1 MiB, up to 16 MiB). Choose an absolute, normalized destination path under an existing, private directory on a trusted local filesystem with hard-link support. Keep that directory, its ancestors and the parts stable through assembly and reconciliation. Put every part next to the destination. Keep all paths free of symlinks, protected state and reserved `.twin-` components. Each part must be a regular, single-link file and on POSIX must be owned by the worker account. An existing destination remains in place.
+
+1. Verify the complete source bytes and retain their `size` and SHA-256. When reading the bytes from a different worker, use the source read and hash checks in [Transfer bytes between local workers](#transfer-bytes-between-local-workers).
+2. Split the verified bytes into 1 MiB (1,048,576-byte) parts. The final part holds the remaining bytes and is a full 1 MiB for an exact multiple. Name each part `transfer-<full-sha256>-<index>.part`, using the lowercase digest of the complete source and a zero-based decimal index without padding. Preview the part paths and record each part's byte count and SHA-256 alongside the full digest.
+3. Deliver missing parts with `host.file.create_binary` on the destination installation. Use each part's absolute path, canonical base64 and its own SHA-256. Assign a distinct stable operation ID to each part. Verify the destination part with `host.file.hash` after creation. To resume, use the same full digest and directory and reuse only parts whose byte counts and digests match the recorded values. Stop on a mismatched part. After a lost reply, settle the original claim before deciding whether the part is missing.
+4. Once every part verifies, run `host.file.assemble_binary` with the absent destination `path`, the total `size` and the full `sha256`. Assign a separate stable operation ID to assembly. The worker derives the part names from the digest and size, checks them, and publishes through an exclusive hard link only after the complete size and digest match. The result contains `created: true`, `bytes` and `sha256`. Verify the destination with `host.file.hash` and compare both size and digest with the source.
+
+### Disposable two-part example
+
+This Node.js example previews part names and digests for a synthetic 1,048,577-byte source. Use `parts[index].toString('base64')` for that part's creation request and use the displayed per-part digest as its `sha256`.
+
+```js
+const { createHash } = require('node:crypto')
+const sha256 = data => createHash('sha256').update(data).digest('hex')
+const partSize = 1024 * 1024
+const source = Buffer.alloc(partSize + 1, 0xa5)
+source[partSize] = 0xff
+const fullDigest = sha256(source)
+const parts = [source.subarray(0, partSize), source.subarray(partSize)]
+for (const [index, part] of parts.entries()) {
+  console.log(`transfer-${fullDigest}-${index}.part`, part.length, sha256(part))
+}
+```
+
+After verifying the two parts under `C:\scratch`, use an absent destination in the same private directory. Substitute the destination installation's machine ID for `Destination-1`. A compact session uses `capabilities.define` with `mode: "run"` and the same remaining arguments.
+
+```jsonl
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"capabilities.run","arguments":{"ref":"host.file.assemble_binary","target":"Destination-1","operationId":"fixture-assemble-1","args":{"path":"C:\\scratch\\assembly.bin","size":1048577,"sha256":"8290693b68ea1c3885eae70763d710272c0b75ed1668156672b628a52adab8d3"}}}}
+```
+
+For a recorded `ENOENT`, verify the expected part path and deliver the missing part. For `HASH_MISMATCH`, check part lengths, order and digests against the preview. For `FILE_CHANGED`, stop part writes and reverify the parts before a new attempt. For `NOT_FILE`, `UNSAFE_PATH` or `PROTECTED_STATE`, review the directory and part safety. For `EEXIST`, check the existing destination and choose a separate absent path if you still need a new file. Use a new operation ID for a fresh request after a recorded refusal.
+
+For a lost assembly reply, retry the identical request on the same installation with the same operation ID. Reconciliation after publication uses the bound destination proof and destination bytes. It can verify the outcome even if the parts are unavailable. If the worker reports `OPERATION_UNKNOWN`, preserve the witness, destination, parts and any proof for manual reconciliation before attempting another write. A replayed success reports the original result. Read the destination again if you need to verify its current contents.
+
+Assembly keeps all source parts. Retain them until the destination hash is verified and the operation is settled. The operator handles part cleanup afterward through the approved local workflow. Use a new file on the same local filesystem for this procedure. Cross-volume workflows, replacing a large existing file and transfers beyond the size limit require separate support and qualification.
+
 ## Lost replies
 
 Retry the identical request on the original machine. On an acknowledged write, the worker authenticates the original result. A recorded preflight refusal for recovery or discard replays as the same refusal even if the filesystem later changes. If the OS reports a busy file during read-only preparation, the worker records `EBUSY`. Check the refusal with `operation.status`. After releasing the lock, review the current file and submit a fresh operation ID. Reusing the previous ID returns its original refusal. A busy error after the write starts can leave an unknown outcome. Reconcile that operation before trying another write.
