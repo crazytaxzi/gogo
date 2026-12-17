@@ -22,9 +22,16 @@ Use an existing directory if the tool returns `ENOENT` or `NOT_DIRECTORY`. Check
 
 ## Inspect, read and verify a file
 
-1. Read `host.file.inspect` with an absolute `path` to check the file kind, size and modification time. Read `host.file.hash` for its SHA-256 digest.
-2. Read `host.file.read` with the same path. Use `encoding: "base64"` for binary data. For UTF-8 and binary reads, advance `offset` by the returned byte count and stop at EOF. For binary, decode each page before concatenating its bytes.
-3. Compare the reconstructed file's digest with the expected SHA-256. Keep the source unchanged while paging. For a client response limit, use `maxResponseBytes` in the outer read arguments. See [response budgets](INTERFACES.md#response-budgets-and-continuation).
+Each `host.file.hash` or `host.file.read` call checks file identity, size and timestamps. Separate calls do not share a snapshot. Pause writers or use a stable copy in a trusted directory. Concurrent directory swaps are outside this workflow.
+
+1. Check the absolute path with `host.file.inspect`. Hash the source with `host.file.hash` and retain its `size` and `sha256`.
+2. Start `host.file.read` at offset zero with `encoding: "base64"` for byte-exact transfers. Check each page’s `offset` and `size`, decode it separately and confirm the decoded length equals `bytes`. Advance by `bytes` until `eof`. A [response budget](INTERFACES.md#response-budgets-and-continuation) can shorten pages.
+3. Hash the reassembled bytes and call `host.file.hash` on the source again. Compare both lengths and both digests with the original. On `FILE_CHANGED`, a mismatch or zero progress before EOF, discard the partial transfer and restart from a stable source.
+4. After an authorized transfer, call `host.file.hash` on the receiving worker. If either value differs, preserve the destination and [review the write receipt](WriteSafety.md) before any further write.
+
+For `ENOENT` or `NOT_FILE`, check the path. For `EACCES` or `EPERM`, check the worker account’s permissions. For `UNSAFE_PATH` or `PROTECTED_STATE`, select an ordinary file outside protected state and reserved paths, without symlinks. For UTF-8 text, advance by `bytes` and increase `length` on `RANGE_TOO_SMALL`. Use base64 for `INVALID_UTF8`.
+
+Direct hashes yield between chunks. Each stdio worker still handles requests in order. Two direct hashes can run per process. On `HASH_BUSY`, wait for one to finish. For durable background hashing of files up to 16 GiB, describe `host.file.hash` and run the local `job.submit` control with `ref`, the hash tool’s revision as `expectedRevision` and `args.path`. Retain the returned `jobId` for `job.status` or `job.cancel`.
 
 Use `host.directory.list` for immediate entries and `host.file.search` for case-insensitive filename substring matches below an absolute directory. Check the returned truncation flag before treating the result as complete. Search uses a bounded traversal.
 

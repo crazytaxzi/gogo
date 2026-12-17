@@ -522,41 +522,100 @@ function gitStatus({path},{protectedPath}={}) {
   } finally { fs.rmSync(root,{recursive:true,force:true}) }
 }
 
-function read({path,offset=0,length=8192,encoding='utf8'}) {
-  return file(path,(fd,{size})=>{
-    const buf=bytes(fd,Math.min(offset,size),length)
-    let count=buf.length, data
-    if (encoding==='base64') data=buf.toString('base64')
-    else {
-      try {
-        const decoder=new TextDecoder('utf8',{fatal:true,ignoreBOM:true})
-        data=decoder.decode(buf,{stream:offset+count<size})
-      } catch { fail('INVALID_UTF8') }
-      count=Buffer.byteLength(data)
-      if (count<buf.length) {
-        // Verify the whole pending scalar before returning the shorter page.
-        const width=buf[count]<0xe0?2:buf[count]<0xf0?3:4
-        const pending=bytes(fd,offset+count,width)
-        if (pending.length!==width) fail('INVALID_UTF8')
-        decode(pending)
-        if (!count) fail('RANGE_TOO_SMALL')
-      }
-    }
-    return {offset,encoding,size,bytes:count,eof:offset+count>=size,data}
-  })
+const inputFlags=fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW??0) | (fs.constants.O_NONBLOCK??0)
+
+function inputSnapshot(path,protectedPath) {
+  const before=fs.lstatSync(path,{bigint:true})
+  if (before.isSymbolicLink()) fail('UNSAFE_PATH')
+  if (!before.isFile()) fail('NOT_FILE')
+  if (protectedPath?.(path)) fail('PROTECTED_STATE')
+  const size=Number(before.size)
+  if (!Number.isSafeInteger(size) || size<0) fail('FILE_TOO_LARGE')
+  const same=stat=>stat?.isFile() && stat.dev===before.dev && stat.ino===before.ino &&
+    stat.size===before.size && stat.mtimeNs===before.mtimeNs && stat.ctimeNs===before.ctimeNs
+  return {size,verify(opened) {
+    checkPath(path,true)
+    if (protectedPath?.(path)) fail('PROTECTED_STATE')
+    if (!same(opened) || !same(fs.lstatSync(path,{bigint:true,throwIfNoEntry:false}))) fail('FILE_CHANGED')
+  }}
 }
-function hash({path}) {
-  return file(path,(fd,{size,mtimeMs})=>{
-    const hasher=createHash('sha256')
-    for (let i=0;i<size;i+=maxEdit) {
-      const chunk=bytes(fd,i,Math.min(maxEdit,size-i))
-      if (!chunk.length) fail('FILE_CHANGED')
-      hasher.update(chunk)
+
+// Only translate disappearance once the initial named file was observed.
+// Async filesystem rejections must not expose native messages or paths.
+function inputFailure(error) {
+  const code=error?.code
+  if (['ENOENT','ENOTDIR','EISDIR','ELOOP','ESTALE'].includes(code)) fail('FILE_CHANGED')
+  fail(typeof code==='string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)?code:'IO_ERROR')
+}
+
+function read({path,...range},{protectedPath}={}) {
+  const {size,verify}=inputSnapshot(path,protectedPath)
+  let fd
+  try {
+    fd=fs.openSync(path,inputFlags)
+    verify(fs.fstatSync(fd,{bigint:true}))
+    // A change during a split UTF-8 sequence takes precedence over a decode error.
+    try { return readRange(fd,size,range) }
+    finally { verify(fs.fstatSync(fd,{bigint:true})) }
+  } catch (error) { inputFailure(error) }
+  finally { if (fd!==undefined) fs.closeSync(fd) }
+}
+
+function readRange(fd,size,{offset=0,length=8192,encoding='utf8'}) {
+  const expected=Math.min(length,Math.max(0,size-offset))
+  const buf=bytes(fd,offset,expected)
+  if (buf.length!==expected) fail('FILE_CHANGED')
+  let count=buf.length, data
+  if (encoding==='base64') data=buf.toString('base64')
+  else {
+    try {
+      const decoder=new TextDecoder('utf8',{fatal:true,ignoreBOM:true})
+      data=decoder.decode(buf,{stream:offset+count<size})
+    } catch { fail('INVALID_UTF8') }
+    count=Buffer.byteLength(data)
+    if (count<buf.length) {
+      // Verify the whole pending scalar before returning the shorter page.
+      const width=buf[count]<0xe0?2:buf[count]<0xf0?3:4
+      if (width>size-offset-count) fail('INVALID_UTF8')
+      const pending=bytes(fd,offset+count,width)
+      if (pending.length!==width) fail('FILE_CHANGED')
+      decode(pending)
+      if (!count) fail('RANGE_TOO_SMALL')
     }
-    const end=fs.fstatSync(fd)
-    if (end.size!==size || end.mtimeMs!==mtimeMs) fail('FILE_CHANGED')
+  }
+  return {offset,encoding,size,bytes:count,eof:offset+count>=size,data}
+}
+
+let activeHashes=0
+function hash({path},{protectedPath}={}) {
+  if (activeHashes>=2) fail('HASH_BUSY')
+  const snapshot=inputSnapshot(path,protectedPath)
+  return hashContents(path,snapshot)
+}
+
+async function hashContents(path,{size,verify}) {
+  activeHashes++
+  try {
+    const hasher=createHash('sha256')
+    const handle=await fs.promises.open(path,inputFlags)
+    let end
+    try {
+      verify(await handle.stat({bigint:true}))
+      const buffer=Buffer.allocUnsafe(Math.min(size,1024*1024))
+      for (let offset=0;offset<size;) {
+        const length=Math.min(buffer.length,size-offset)
+        const {bytesRead}=await handle.read(buffer,0,length,offset)
+        if (!Number.isInteger(bytesRead) || bytesRead<=0 || bytesRead>length) fail('FILE_CHANGED')
+        hasher.update(buffer.subarray(0,bytesRead))
+        offset+=bytesRead
+      }
+      end=await handle.stat({bigint:true})
+    } finally { await handle.close() }
+    // Check the named path and protection after the last asynchronous yield.
+    verify(end)
     return {size,sha256:hasher.digest('hex')}
-  })
+  } catch (error) { inputFailure(error) }
+  finally { activeHashes-- }
 }
 
 function logVersion(stat) {

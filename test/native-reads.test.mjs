@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
+import { createApp } from '../src/app.mjs'
 
 const worker = fileURLToPath(new URL('../src/main.mjs',import.meta.url))
 const machine = 'Fixture-Node'
@@ -53,11 +54,12 @@ async function* frames(stdout) {
   assert.equal(pending.length,0,'worker ended inside a JSON frame')
 }
 
-function connect(state,compact,machineName=machine) {
+function connect(state,compact,machineName=machine,preload) {
+  const setup=preload?['--import','data:text/javascript;base64,'+Buffer.from(preload).toString('base64')]:[]
   const profileArgs = compact ? ['--compact'] : []
   const env={...process.env}
   delete env.TWIN_SESSION_CHANNEL
-  const child = spawn(process.execPath,[worker,'--machine',machineName,'--state',state,'--no-jobs',...profileArgs],
+  const child = spawn(process.execPath,[...setup,worker,'--machine',machineName,'--state',state,'--no-jobs',...profileArgs],
     {cwd:dirname(state),env,stdio:['pipe','pipe','pipe'],windowsHide:true,timeout:20_000,killSignal:'SIGKILL'})
   let stderr = '', processError
   child.stderr.setEncoding('utf8').on('data',chunk=>{stderr += chunk})
@@ -704,6 +706,7 @@ for (const compact of [false,true]) {
     })
     await transferWorker(source.state,compact,sourceMachine,async rpc=>{
       while (offset<sourceHash.size) await readPage(rpc)
+      assert.ok(isDeepStrictEqual(await hash(rpc,source.binaryPath),sourceHash),'source changed during paging')
     })
     const received=Buffer.concat(parts)
     assert.ok(received.equals(source.binary) && sha256(received)===sourceHash.sha256,'reassembled source digest mismatch')
@@ -772,3 +775,76 @@ for (const compact of [false,true]) {
     })
   })
 }
+
+// Replace each disposable name once after open, before its descriptor is read.
+// This avoids relying on filesystem speed or a timer to land inside a read.
+const replaceAfterOpen=`
+  import fs from 'node:fs'
+  import {join} from 'node:path'
+  import {syncBuiltinESMExports} from 'node:module'
+  const names=new Set(['hash.bin','range.bin'].map(name=>join(process.cwd(),name)))
+  function swap(path) {
+    if (!names.delete(path)) return
+    fs.renameSync(path,path+'.old')
+    fs.renameSync(path+'.next',path)
+  }
+  const openSync=fs.openSync, open=fs.promises.open
+  fs.openSync=(path,...args)=>{
+    const fd=openSync(path,...args)
+    swap(path)
+    return fd
+  }
+  fs.promises.open=async(path,...args)=>{
+    const handle=await open(path,...args)
+    swap(path)
+    return handle
+  }
+  syncBuiltinESMExports()
+`
+
+for (const compact of [false,true]) {
+  const profile=compact?'compact':'standard'
+  test(`hash and range reject replaced files then recover via stdio (${profile})`,async t=>{
+    const {state,binary}=fixture(t)
+    const replacement=Buffer.alloc(binary.length,0xab)
+    const rpc=connect(state,compact,machine,replaceAfterOpen)
+    try {
+      await transferExchange('initialize',()=>rpc.initialize())
+      for (const [ref,name] of [['host.file.hash','hash.bin'],['host.file.read','range.bin']]) {
+        const path=join(dirname(state),name)
+        writeFileSync(path,binary)
+        writeFileSync(path+'.next',replacement)
+        const args=name==='hash.bin'?{path}:{path,offset:23,length:61,encoding:'base64'}
+        const read=()=>transferExchange(ref,()=>rpc.read(ref,args,{maxResponseBytes:2048}))
+        const changed=await read()
+        assert.ok(changed.bytes<=2048)
+        transferResult(changed,ref,'FILE_CHANGED')
+        assert.ok(readFileSync(path+'.old').equals(binary))
+        const stable=transferResult(await read(),ref)
+        const expected=name==='hash.bin'?{size:binary.length,sha256:sha256(replacement)}:
+          {offset:23,encoding:'base64',size:binary.length,bytes:61,eof:false,data:replacement.subarray(23,84).toString('base64')}
+        assert.ok(isDeepStrictEqual(stable,expected),'retry did not read the replacement')
+      }
+    } finally { await transferExchange('close',()=>rpc.close()) }
+  })
+}
+
+test('in-process health read finishes while a direct large hash is in progress',async t=>{
+  const {state,binaryPath}=fixture(t)
+  const data=Buffer.alloc(8*1024*1024+1,0x58)
+  writeFileSync(binaryPath,data)
+  const app=createApp({machine,stateDir:state,startJobs:false})
+  try {
+    const order=[]
+    const hash=app.dispatch('capabilities.read',{ref:'host.file.hash',args:{path:binaryPath}})
+      .then(value=>{ order.push('hash'); return value })
+    // Exercise another event-loop turn. The stdio loop still serves one frame at a time.
+    const health=new Promise(resolve=>setImmediate(resolve))
+      .then(()=>app.dispatch('capabilities.read',{ref:'host.mcp.heart',args:{}}))
+      .then(value=>{ order.push('health'); return value })
+    const [digest,observation]=await Promise.all([hash,health])
+    assert.equal(observation.machine,machine)
+    assert.deepEqual(digest,{size:data.length,sha256:sha256(data)})
+    assert.deepEqual(order,['health','hash'])
+  } finally { await app.close() }
+})

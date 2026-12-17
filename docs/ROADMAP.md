@@ -12,7 +12,7 @@ This repository is an engineering checkpoint. The native and browser consoles sh
 
 **D02 source checkpoint passed.** The local toolbox passed revision-aware edit and test, atomic comment-based enablement, invalid import rejection and interrupted index rebuild checks. Ranked FTS5 results and committed history matched after interrupted rebuilds on two Windows PCs. See [local toolbox](Toolbox.md).
 
-**D03 source checkpoint passed for local file hashing.** [Local jobs](Jobs.md) support persistent, bounded SHA-256 reads up to 16 GiB with progress and cancellation. Tests covered concurrent reads, responsive health checks, process loss, replay and failure of the scheduler lock. Direct file hashes remain synchronous. Cross-machine ownership remains in F02.
+**D03 source checkpoint passed for local file hashing.** [Local jobs](Jobs.md) support persistent, bounded SHA-256 reads up to 16 GiB with progress and cancellation. Tests covered concurrent reads, responsive health checks, process loss, replay and failure of the scheduler lock. Direct hashes yield between chunks and share two in-process slots. Use durable jobs for progress, cancellation or restart recovery. Cross-machine ownership remains in F02.
 
 **C05 source checkpoint passed for native file rehearsal.** The [file verifier](Rehearsal.md) passed independently on two physical Windows PCs with disposable NTFS fixtures and verified cleanup. The source tests also cover file staging, apply, rollback and interrupted recovery. Other provider effects remain live-only until qualified.
 
@@ -27,7 +27,7 @@ Installed qualification continues in C01 and J03. See [verification](TESTING.md)
 
 ## Capabilities, routing and continuity
 
-- [ ] **D04** — Complete native file, process, service, network, development and media workflows with observable effects and recovery. [Native reads](NativeReads.md) cover directory-based drive capacity, binary and text ranges, filename and literal content search, filtered local logs, PNG and GIF header inspection and Git HEAD metadata. [File rehearsal](Rehearsal.md) checks separate state and target volumes in either profile. Packaged Windows workers can list local drives, processes and services. Installed identity, process and service controls, transfer recovery and broader providers remain open.
+- [ ] **D04** — Complete native system and development workflows. The [native checklist](NativeContracts.md) records prerequisites, outcomes and recovery for 31 handlers. Packaged Windows tests compare names, access modes and input schemas in both profiles, then exercise drive, process, service and event reads. [Native reads](NativeReads.md) also cover file ranges and hashes, search, media, Git, local network interfaces, Docker inventory and an anonymous check of the configured HTTPS endpoint. [File rehearsal](Rehearsal.md) and [write recovery](WriteSafety.md) cover isolated creation, staged replacement, rollback and replay. Remaining work includes installed identity, process and service controls, larger transfers, direct peer transfer, real provider qualification and isolation tests during outages.
 - [ ] **D05** — Qualify Chrome and Firefox in managed and signed-in sessions, including navigation, scoped reads, input, transfers, recording, replay and stale references.
 - [ ] **D06** — Qualify OBS scene, stream and recording controls on isolated targets with verified outcomes.
 - [ ] **D07** — Qualify Photoshop document and layer operations, undo, export and controlled script execution on disposable work.
