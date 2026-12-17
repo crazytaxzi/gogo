@@ -8,10 +8,11 @@ const reject=rows=>assert.throws(()=>assertNativeContracts(rows),{message:'NATIV
 const rows=()=>tools.map(({id,handler,readOnly,inputSchema})=>({id,handler,readOnly,inputSchema:structuredClone(inputSchema)}))
 
 test('the reviewed registry pins each native handler exactly once',()=>{
-  assert.equal(nativeContracts.length,32)
-  assert.equal(new Set(nativeContracts.map(pin=>pin.id)).size,32)
+  assert.equal(nativeContracts.length,33)
+  assert.equal(new Set(nativeContracts.map(pin=>pin.id)).size,33)
   assert.deepEqual(nativeContracts.filter(pin=>!pin.readOnly).map(pin=>pin.id).sort(),[
-    'file.apply','file.assemble_binary','file.create_binary','file.discard','file.recover','file.rollback','file.stage','file.stage_binary'
+    'file.apply','file.assemble_binary','file.create_binary','file.discard','file.recover','file.rollback','file.stage','file.stage_binary',
+    'process.stop'
   ])
   assert.ok(Object.isFrozen(nativeContracts))
   for (const pin of nativeContracts) {

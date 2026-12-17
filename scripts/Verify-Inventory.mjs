@@ -38,6 +38,8 @@ function checkBoundary(exe,options) {
     ['process.inspect'],['process.inspect','0'],['process.inspect','01'],
     ['process.inspect','+1'],['process.inspect','1.5'],['process.inspect',String(maxPid+1)],
     ['process.inspect',String(maxPid),'extra'],
+    ['process.stop'],['process.stop','0','2024-01-01T00:00:00.0000000Z'],
+    ['process.stop','1','invalid'],['process.stop','1','2024-01-01T00:00:00.0000000Z','extra'],
     ['service.inspect'],['service.inspect','Rpc Ss'],['service.inspect','RpcSs*'],
     ['service.inspect','a'.repeat(257)],['service.inspect',rpcService,'extra']
   ]) {
@@ -202,7 +204,56 @@ async function verifyDetails(call,descriptions,pid) {
     'SERVICE_NOT_FOUND')
 }
 
-async function verifyProfile(profile,node,worker,options,contracts) {
+async function verifyProcessStop(call,descriptions,node,options,profile) {
+  const description=descriptions.get('process.stop')
+  const schema={type:'object',properties:{
+    pid:{type:'integer',minimum:1,maximum:maxPid},
+    startedUtc:{type:'string',minLength:28,maxLength:28,
+      pattern:'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{7}Z$'}
+  },required:['pid','startedUtc'],additionalProperties:false}
+  check(description?.handler==='process.stop' && description.readOnly===false &&
+    description.available!==false && isDeepStrictEqual(description.inputSchema,schema),
+    'process.stop incorrect description')
+
+  const target=spawn(node,['-e','setInterval(()=>{},1000)'],
+    {...options,stdio:'ignore',timeout:90_000})
+  let targetError=false
+  target.once('error',()=>{targetError=true})
+  const closed=new Promise(resolve=>target.once('close',(code,signal)=>resolve({code,signal})))
+  try {
+    check(Number.isInteger(target.pid) && target.pid>0,'disposable process did not start')
+    const detail=await call('read','process.inspect',{args:{pid:target.pid},maxResponseBytes:budget})
+    check(detail.pid===target.pid && typeof detail.startedUtc==='string','disposable process identity missing')
+    const input={pid:target.pid,startedUtc:detail.startedUtc}
+    await call('read','process.stop',{args:input},'READ_ONLY_REQUIRED')
+    for (const args of [{},{pid:0,startedUtc:input.startedUtc},{pid:input.pid},
+      {pid:input.pid,startedUtc:'2023-02-29T00:00:00.0000000Z'},{...input,extra:true}])
+      await call('run','process.stop',{target:machine,operationId:'invalid-'+randomUUID(),args},'INVALID_INPUT')
+
+    const last=Number(input.startedUtc.at(-2))
+    const stale={...input,startedUtc:input.startedUtc.slice(0,-2)+((last+1)%10)+'Z'}
+    await call('run','process.stop',{target:machine,operationId:'process-stale-'+profile,args:stale},
+      'PROCESS_STALE')
+    const survived=await call('read','process.inspect',{args:{pid:target.pid},maxResponseBytes:budget})
+    check(survived.startedUtc===input.startedUtc,'stale identity changed the disposable process')
+
+    const operationId='process-stop-'+profile
+    const result=await call('run','process.stop',{target:machine,operationId,args:input})
+    check(isDeepStrictEqual(result,{...input,exited:true}),'incorrect process.stop result')
+    const timeout=new Promise((_,reject)=>setTimeout(()=>reject(new CheckFailure('process did not exit')),7000))
+    await Promise.race([closed,timeout])
+    check(!targetError && target.exitCode!==null,'disposable process exit was not observed')
+    await call('read','process.inspect',{args:{pid:target.pid},maxResponseBytes:budget},'PROCESS_NOT_FOUND')
+    check(isDeepStrictEqual(await call('run','process.stop',{target:machine,operationId,args:input}),result),
+      'same-session process.stop receipt did not replay')
+    return {operationId,args:input,result}
+  } finally {
+    if(target.exitCode===null && target.signalCode===null) target.kill('SIGKILL')
+    await closed
+  }
+}
+
+async function verifyProfile(profile,node,worker,options,contracts,replay) {
   const compact = profile==='compact'
   const child = spawn(node,[worker,'--machine',machine,'--state',join(options.cwd,profile),
     '--no-jobs',...(compact?['--compact']:[])],{...options,stdio:['pipe','pipe','ignore'],timeout:90_000})
@@ -271,6 +322,12 @@ async function verifyProfile(profile,node,worker,options,contracts) {
       clientInfo:{name:'inventory-verification',version:'1'}})
     check(hello.protocolVersion===protocolVersion && hello.serverInfo.name==='Twin '+machine,'initialization failed')
     child.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+    if (replay) {
+      const {result,...request}=replay
+      check(isDeepStrictEqual(await call('run','process.stop',{target:machine,...request}),result),
+        'restart process.stop receipt did not replay')
+      return {replayed:true}
+    }
     const {tools} = await request('tools/list')
     check(isDeepStrictEqual(tools.map(tool=>tool.name).sort(),(compact?['define','search']:
       ['describe','read','run','search']).map(mode=>'capabilities.'+mode)),'unexpected public tools')
@@ -320,8 +377,9 @@ async function verifyProfile(profile,node,worker,options,contracts) {
     await find('process.list',item=>item.pid===child.pid && item.name.toLowerCase()==='node',3)
     await find('service.list',item=>item.name.toLowerCase()===rpcService.toLowerCase() && item.status==='Running')
     await verifyDetails(call,descriptions,child.pid)
-    return {profile,requests,pages,maxBudgetedBytes,eventLogsWithRows,eventContinuations,
-      nativeContracts:descriptions.size}
+    const stop=await verifyProcessStop(call,descriptions,node,options,profile)
+    return {summary:{profile,requests,pages,maxBudgetedBytes,eventLogsWithRows,eventContinuations,
+      nativeContracts:descriptions.size,processStop:true},stop}
   } finally {
     child.stdin.end()
     const code = await closed
@@ -354,7 +412,11 @@ async function main() {
     const options = {cwd,env,windowsHide:true,timeout:10_000,killSignal:'SIGKILL'}
     checkBoundary(exe,options)
     const results = []
-    for (const profile of ['standard','compact']) results.push(await verifyProfile(profile,node,worker,options,contracts))
+    for (const profile of ['standard','compact']) {
+      const checked=await verifyProfile(profile,node,worker,options,contracts)
+      await verifyProfile(profile,node,worker,options,contracts,checked.stop)
+      results.push(checked.summary)
+    }
     return results
   } finally {
     rmSync(cwd,{recursive:true,force:true,maxRetries:5,retryDelay:100})

@@ -36,6 +36,8 @@ const logProperties = {
   cursor:{...string(164),description:'Continuation from the same path, filter and unchanged file.'}
 }
 const expectedSha256 = {...string(64,64),pattern:'^[0-9a-f]{64}$'}
+const processStartedUtc = {...string(28,28),
+  pattern:'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{7}Z$'}
 const stageId = {...string(160,160),pattern:'^[0-9a-f]{160}$'}
 
 function validate(args,{properties,required},allowMissing) {
@@ -1358,9 +1360,17 @@ async function inventoryResponse(id,...selectors) {
   catch { fail('INVENTORY_INVALID_RESPONSE') }
   if (!data || typeof data!=='object') fail('INVENTORY_INVALID_RESPONSE')
   if (Object.keys(data).length===1 && (['ACCESS_DENIED','INVENTORY_FAILED'].includes(data.error) ||
-      (id==='process.inspect' && data.error==='PROCESS_NOT_FOUND') ||
+      (['process.inspect','process.stop'].includes(id) && data.error==='PROCESS_NOT_FOUND') ||
+      (id==='process.stop' && data.error==='PROCESS_STALE') ||
       (id==='service.inspect' && data.error==='SERVICE_NOT_FOUND'))) fail(data.error)
   return data
+}
+
+function validProcessStartedUtc(value) {
+  if (typeof value!=='string' || value.length!==28 || value.startsWith('0000') ||
+      !/^[0-9]{4}Z$/.test(value.slice(23))) return false
+  const ms=value.slice(0,23)+'Z'
+  return Number.isFinite(Date.parse(ms)) && new Date(ms).toISOString()===ms
 }
 
 function validProcessDetail({pid,name,startedUtc,workingSetBytes},requested) {
@@ -1368,11 +1378,7 @@ function validProcessDetail({pid,name,startedUtc,workingSetBytes},requested) {
       !/[^\p{White_Space}\ufeff]/u.test(name) || /[\p{Cc}<>:"/\\|?*]/u.test(name)) return false
   if (typeof workingSetBytes!=='string' || !/^(0|[1-9][0-9]{0,18})$/.test(workingSetBytes) ||
       BigInt(workingSetBytes)>0x7fffffffffffffffn) return false
-  // Validate the calendar at JS precision while retaining all seven fractional digits.
-  if (typeof startedUtc!=='string' || startedUtc.length!==28 || startedUtc.startsWith('0000') ||
-      !/^[0-9]{4}Z$/.test(startedUtc.slice(23))) return false
-  const ms=startedUtc.slice(0,23)+'Z'
-  return Number.isFinite(Date.parse(ms)) && new Date(ms).toISOString()===ms
+  return validProcessStartedUtc(startedUtc)
 }
 
 async function inventoryDetail(id,selector,{fitsResponse}={}) {
@@ -1383,6 +1389,24 @@ async function inventoryDetail(id,selector,{fitsResponse}={}) {
   if (!matches || Object.keys(row).length!==4) fail('INVENTORY_INVALID_RESPONSE')
   if (fitsResponse && !fitsResponse(row)) fail('RESULT_TOO_LARGE')
   return row
+}
+
+function stopProcess({pid,startedUtc}) {
+  if (!validProcessStartedUtc(startedUtc)) fail('INVALID_INPUT')
+  return async()=>{
+    let row
+    try { row=await inventoryResponse('process.stop',pid,startedUtc) }
+    catch (error) {
+      // The provider emits these only before TerminateProcess on its pinned handle.
+      if (['PROCESS_NOT_FOUND','PROCESS_STALE'].includes(error?.code))
+        throw new FileGuardRefusal(error.code)
+      throw error
+    }
+    if (!row || typeof row!=='object' || Object.keys(row).length!==3 ||
+        row.pid!==pid || row.startedUtc!==startedUtc || row.exited!==true)
+      fail('INVENTORY_INVALID_RESPONSE')
+    return row
+  }
 }
 
 async function inventory(id,{offset=0,limit=25},{fitsResponse}={}) {
@@ -1844,6 +1868,9 @@ export const tools=[
     {path,stageId},['path','stageId'],discard,false),
   inventoryDetailTool('process.inspect','Inspect Windows process','Read the current process name, UTC start time and working set in bytes for one local PID.',
     'pid',integer(0x7fffffff)),
+  {...tool('process.stop','Stop exact Windows process','Terminate the local process only when its PID and UTC start time still match a fresh process.inspect result, then confirm exit.',
+    {pid:integer(0x7fffffff),startedUtc:processStartedUtc},['pid','startedUtc'],stopProcess,false),
+    unavailable:inventoryUnavailable},
   inventoryDetailTool('service.inspect','Inspect Windows service','Read the current status and supported controls for one exact, case-sensitive local service key.',
     'name',{...string(256),pattern:'^[A-Za-z0-9._-]+$'}),
   inventoryTool('event.system','List Windows System events','metadata for up to 1000 recent Windows System events (newest first)'),

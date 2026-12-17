@@ -279,6 +279,7 @@ const inventoryIds=['drive.list','process.list','service.list',...eventIds]
 const processDetail={pid:2147483647,name:'Fixture.作業',startedUtc:'2024-02-29T23:59:59.1234567Z',
   workingSetBytes:'9223372036854775807'}
 const serviceDetail={name:'Fixture_Service-1.test',status:'Running',canStop:true,canPauseAndContinue:false}
+const processStopped={pid:processDetail.pid,startedUtc:processDetail.startedUtc,exited:true}
 const detailCases=[
   {id:'process.inspect',input:{pid:processDetail.pid},row:processDetail,notFound:'PROCESS_NOT_FOUND',
     properties:{pid:{type:'integer',minimum:1,maximum:2147483647}}},
@@ -617,6 +618,42 @@ test('inventory detail requests use exact provider argv and return bounded point
   reply.body={...serviceDetail,name}
   assert.deepEqual(await service.invoke({name}),reply.body)
   assert.deepEqual(calls.at(-1).args,['--inventory','service.inspect',name])
+})
+
+test('process stop uses exact provider identity and validates the closed write response',async t=>{
+  const {get,root,provider,calls,reply}=await inventoryFixture(t)
+  const entry=get('process.stop')
+  assert.equal(entry?.readOnly,false)
+  assert.equal(entry.unavailable(),undefined)
+  assert.deepEqual(entry.inputSchema,{
+    type:'object',properties:{
+      pid:{type:'integer',minimum:1,maximum:2147483647},
+      startedUtc:{type:'string',minLength:28,maxLength:28,
+        pattern:'^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{7}Z$'}
+    },required:['pid','startedUtc'],additionalProperties:false
+  })
+  const input={pid:processDetail.pid,startedUtc:processDetail.startedUtc}
+  for (const bad of [{},{pid:0,startedUtc:input.startedUtc},{pid:input.pid},
+    {pid:input.pid,startedUtc:'2023-02-29T00:00:00.0000000Z'},{...input,extra:true}])
+    await assert.rejects(entry.invoke(bad),{code:'INVALID_INPUT'})
+  assert.equal(calls.length,0)
+
+  reply.body=processStopped
+  assert.deepEqual(await entry.invoke(input),processStopped)
+  assert.deepEqual(calls.at(-1).args,['--inventory','process.stop',String(input.pid),input.startedUtc])
+  assert.equal(calls.at(-1).file,provider)
+  assert.equal(calls.at(-1).options.cwd,root)
+
+  for (const body of [null,{},[],{...processStopped,pid:1},
+    {...processStopped,startedUtc:'2024-02-29T23:59:59.1234568Z'},
+    {...processStopped,exited:false},{...processStopped,private:'x'}]) {
+    reply.body=body
+    await assert.rejects(entry.invoke(input),{code:'INVENTORY_INVALID_RESPONSE'})
+  }
+  for (const error of ['PROCESS_NOT_FOUND','PROCESS_STALE','ACCESS_DENIED','INVENTORY_FAILED']) {
+    reply.body={error}
+    await assert.rejects(entry.invoke(input),{code:error,message:error})
+  }
 })
 
 test('inventory detail validators fail closed on malformed or private metadata',async t=>{

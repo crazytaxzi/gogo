@@ -12,6 +12,7 @@ namespace Sentionce.Service;
 
 static class WindowsInventory
 {
+    sealed class ProcessStaleException : Exception { }
     static bool TryNumber(string value, out int number)
     {
         // TryParse alone accepts trailing NULs.
@@ -45,6 +46,10 @@ static class WindowsInventory
         {
             if (args.Length != 3) return 2;
         }
+        else if (args[1] == "process.stop")
+        {
+            if (args.Length != 4) return 2;
+        }
         else if (args.Length != 4 ||
             !TryNumber(args[2], out offset) || offset is < 0 or > 1_000_000 ||
             !TryNumber(args[3], out limit) || limit is < 1 or > 100)
@@ -58,6 +63,11 @@ static class WindowsInventory
                 case "process.inspect":
                     if (!TryNumber(args[2], out int pid) || pid <= 0 || args[2][0] == '0') return 2;
                     response = InspectProcess(pid);
+                    break;
+                case "process.stop":
+                    if (!TryNumber(args[2], out int stopPid) || stopPid <= 0 || args[2][0] == '0' ||
+                        !TryProcessTime(args[3], out DateTime expectedStart)) return 2;
+                    response = StopProcess(stopPid, expectedStart);
                     break;
                 case "service.inspect":
                     if (args[2].Length is < 1 or > 256 ||
@@ -101,8 +111,9 @@ static class WindowsInventory
             {
                 UnauthorizedAccessException or SecurityException or Win32Exception { NativeErrorCode: 5 }
                     => "ACCESS_DENIED",
+                ProcessStaleException when args[1] == "process.stop" => "PROCESS_STALE",
                 ArgumentException or InvalidOperationException or Win32Exception { NativeErrorCode: 87 or 1168 }
-                    when args[1] == "process.inspect" => "PROCESS_NOT_FOUND",
+                    when args[1] is "process.inspect" or "process.stop" => "PROCESS_NOT_FOUND",
                 Win32Exception { NativeErrorCode: 1060 } when args[1] == "service.inspect" => "SERVICE_NOT_FOUND",
                 _ => "INVENTORY_FAILED"
             };
@@ -125,6 +136,39 @@ static class WindowsInventory
     [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
     [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
     static extern uint WaitForSingleObject(SafeProcessHandle handle, uint milliseconds);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct NativeFileTime { public uint Low; public uint High; }
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern bool GetProcessTimes(SafeProcessHandle handle, out NativeFileTime created,
+        out NativeFileTime exited, out NativeFileTime kernel, out NativeFileTime user);
+
+    [DllImport("kernel32.dll", ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern bool TerminateProcess(SafeProcessHandle handle, uint exitCode);
+
+    static readonly string ProcessTimeFormat = "yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'";
+
+    static bool TryProcessTime(string value, out DateTime time)
+    {
+        time = default;
+        return value.Length == 28 &&
+            DateTime.TryParseExact(value, ProcessTimeFormat, CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out time) &&
+            time.ToString(ProcessTimeFormat, CultureInfo.InvariantCulture) == value;
+    }
+
+    static DateTime ProcessStart(SafeProcessHandle handle)
+    {
+        if (!GetProcessTimes(handle, out var created, out _, out _, out _))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        long value = unchecked((long)(((ulong)created.High << 32) | created.Low));
+        return DateTime.FromFileTimeUtc(value);
+    }
 
     static byte[] InspectProcess(int pid)
     {
@@ -150,6 +194,32 @@ static class WindowsInventory
             name,
             startedUtc = started.ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff'Z'", CultureInfo.InvariantCulture),
             workingSetBytes = bytes.ToString(CultureInfo.InvariantCulture)
+        });
+    }
+
+    static byte[] StopProcess(int pid, DateTime expectedStart)
+    {
+        const uint terminate = 0x0001, queryLimited = 0x1000, synchronize = 0x00100000;
+        const uint waitObject = 0, waitTimeout = 258;
+        using var pin = OpenProcess(terminate | queryLimited | synchronize, false, pid);
+        if (pin.IsInvalid) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        uint state = WaitForSingleObject(pin, 0);
+        if (state == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (state != waitTimeout) throw new InvalidOperationException();
+
+        DateTime actualStart = ProcessStart(pin);
+        if (actualStart != expectedStart) throw new ProcessStaleException();
+        if (!TerminateProcess(pin, 1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+
+        state = WaitForSingleObject(pin, 5000);
+        if (state == uint.MaxValue) throw new Win32Exception(Marshal.GetLastWin32Error());
+        if (state != waitObject) throw new System.TimeoutException();
+        return JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            pid,
+            startedUtc = actualStart.ToString(ProcessTimeFormat, CultureInfo.InvariantCulture),
+            exited = true
         });
     }
 
