@@ -155,7 +155,7 @@ try {
     Confirm-Checkout
     $trackedOutput = Read-Git @('ls-files', '-z', '--', ':(glob)test/*.test.mjs',
         'engineering/workspace/workspace.test.mjs', 'desktop/NuGet.Config', 'service/Service.csproj',
-        'scripts/Verify-Inventory.mjs', 'scripts/Verify-Replay.mjs', 'scripts/Verify-Transfer.mjs')
+        'scripts/NativeContracts.mjs', 'scripts/Verify-Inventory.mjs', 'scripts/Verify-Replay.mjs', 'scripts/Verify-Transfer.mjs')
     $trackedFiles = $trackedOutput.Split([char] 0, [StringSplitOptions]::RemoveEmptyEntries)
     $testFiles = @($trackedFiles | Where-Object { $_ -clike 'test/*.test.mjs' } | Sort-Object)
     Assert-Runner ($testFiles.Count -gt 0) 'NO_TEST_FILES'
@@ -232,16 +232,45 @@ if (process.platform !== 'win32' || process.arch !== 'x64' || count !== 1) proce
 
     $stage = 'packaged-inventory'
     $inventoryScript = 'scripts/Verify-Inventory.mjs'
-    if ((Test-Path -LiteralPath $inventoryScript) -or $trackedFiles -ccontains $inventoryScript) {
-        Confirm-TrackedFile $inventoryScript
-        $localInventory = Join-Path $verifierRoot 'Verify-Inventory.mjs'
-        Copy-Item -LiteralPath $inventoryScript -Destination $localInventory
-        $inventory = Invoke-RunnerProcess $node @($localInventory, $serviceExe) 240
-        Assert-Runner ($inventory.ExitCode -eq 0) 'INVENTORY_VERIFICATION_FAILED'
-        Write-Output '{"stage":"packaged-inventory","status":"PASS"}'
-    } else {
-        Write-Output '{"stage":"packaged-inventory","status":"SKIP","reason":"not present"}'
+    $contractsScript = 'scripts/NativeContracts.mjs'
+    Confirm-TrackedFile $inventoryScript
+    Confirm-TrackedFile $contractsScript
+    $localInventory = Join-Path $verifierRoot 'Verify-Inventory.mjs'
+    Copy-Item -LiteralPath $inventoryScript -Destination $localInventory
+    Copy-Item -LiteralPath $contractsScript -Destination (Join-Path $verifierRoot 'NativeContracts.mjs')
+    $inventory = Invoke-RunnerProcess $node @($localInventory, $serviceExe) 240
+    $inventoryFailure = 'INVENTORY_VERIFICATION_FAILED'
+    Assert-Runner ($inventory.ExitCode -eq 0 -and $inventory.Stdout.Length -le 4096 -and
+        [Text.Encoding]::UTF8.GetByteCount($inventory.Stdout) -le 4096 -and
+        $inventory.Stdout -cmatch '\A\{[^\r\n]*\}(?:\r?\n)?\z') $inventoryFailure
+    $expectedNativeCount = 29
+    $expectedProfiles = @('standard', 'compact')
+    $seenProfiles = @()
+    $inventoryDocument = $null
+    try {
+        $inventoryDocument = [System.Text.Json.JsonDocument]::Parse($inventory.Stdout, [System.Text.Json.JsonDocumentOptions]::new())
+        $summary = $inventoryDocument.RootElement
+        $summaryNames = @(foreach ($property in $summary.EnumerateObject()) { $property.Name })
+        Assert-Runner ($summaryNames.Count -eq 2 -and $summaryNames -ccontains 'inventory' -and
+            $summaryNames -ccontains 'profiles' -and $summary.GetProperty('inventory').GetString() -ceq 'PASS') $inventoryFailure
+        $profiles = $summary.GetProperty('profiles')
+        Assert-Runner ($profiles.GetArrayLength() -eq $expectedProfiles.Count) $inventoryFailure
+        foreach ($inventoryProfile in $profiles.EnumerateArray()) {
+            $names = @(foreach ($property in $inventoryProfile.EnumerateObject()) { $property.Name })
+            Assert-Runner (@($names -ceq 'profile').Count -eq 1 -and
+                @($names -ceq 'nativeContracts').Count -eq 1) $inventoryFailure
+            $name = $inventoryProfile.GetProperty('profile').GetString()
+            Assert-Runner ($expectedProfiles -ccontains $name -and $seenProfiles -cnotcontains $name -and
+                $inventoryProfile.GetProperty('nativeContracts').GetInt32() -eq $expectedNativeCount) $inventoryFailure
+            $seenProfiles += $name
+        }
+    } catch {
+        throw [InvalidOperationException]::new($inventoryFailure)
+    } finally {
+        if ($null -ne $inventoryDocument) { $inventoryDocument.Dispose() }
     }
+    [ordered] @{ stage = $stage; status = 'PASS'; nativeContracts = $expectedNativeCount;
+        profileCount = $seenProfiles.Count } | ConvertTo-Json -Compress
 
     $stage = 'packaged-replay'
     $replayScript = 'scripts/Verify-Replay.mjs'

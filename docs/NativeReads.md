@@ -1,5 +1,7 @@
 # Native read workflows
 
+See the [native contract checklist](NativeContracts.md) for prerequisites, expected results and recovery steps for each handler.
+
 Use the local MCP worker with files and directories the running account can read. Start with a disposable fixture and initialize either [MCP profile](INTERFACES.md#profiles-and-addressing). Describe the tool if you need its active input schema.
 
 ## Existing tool names

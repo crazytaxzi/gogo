@@ -4,16 +4,28 @@ Use a disposable private checkout on GamePC to prove the verifier before request
 
 ## Offline proof
 
-1. Use a clean, disposable Windows x64 checkout with PowerShell 7, Windows PowerShell for the Windows peer tests, Git, Node 24.24 or later in the Node 24 line (or Node 26.13.0), and the .NET 10 SDK and runtime. Use the full SHA of the reviewed commit that contains the verifier. Ensure the checkout has the service project, the cleared `desktop/NuGet.Config`, and the tracked replay and transfer verifiers.
+1. Use a clean, disposable Windows x64 checkout with PowerShell 7, Windows PowerShell for the Windows peer tests, Git, Node 24.24 or later in the Node 24 line (or Node 26.13.0), and the .NET 10 SDK and runtime. Use the full SHA of the reviewed commit that contains the verifier. Ensure the checkout has the service project, the cleared `desktop/NuGet.Config`, and the tracked native contract, inventory, replay and transfer scripts.
 2. Run from the checkout root. Substitute the reviewed SHA for the placeholder.
 
    ```powershell
    pwsh -NoProfile -File ./scripts/Verify-Runner.ps1 -ExpectedCommit '<reviewed 40-character commit SHA>'
    ```
 
-3. Check the exit code and the JSON status lines. A passing test gate requires a zero exit code, at least one pass, zero failures, and zero cancellations. It reports skips and test file names. The private workspace tests run when present. Packaged inventory runs when its tracked verifier is present. Packaged stdio replay, `packaged-transfer` and the final clean tracked-tree check are required.
+3. Check the exit code and the JSON status lines. A passing test gate requires a zero exit code, at least one pass, zero failures, and zero cancellations. It reports skips and test file names. The private workspace tests run when present. The `packaged-inventory`, `packaged-replay` and `packaged-transfer` stages and the final clean tracked-tree check are required.
 
 The verifier captures child output privately and reports only stage status and the test summary. It checks Node SQLite with FTS, builds a framework-dependent service package with local SDK inputs and no NuGet feeds, and runs the inventory, stdio replay and transfer checks against that package. Subprocesses inherit a limited local-tool environment. Tests receive `A04_TEST_ROOT` inside the checkout and run with up to four concurrent test files. The verifier removes its own `refuse/a04-*` directory, including the disposable package and the copied verifiers' scratch. The inventory checks perform the expected local, read-only Windows queries using the current account. The workflow does no installation, elevation, activation, deployment, or runner configuration.
+
+### Packaged native contracts and Windows inventory
+
+The runner requires the tracked `scripts/Verify-Inventory.mjs` and its sibling `scripts/NativeContracts.mjs`. The packaged worker's catalog is paged in both MCP profiles. The verifier compares each native description's schema and mode with the pins and checks the catalog's handler enum for missing or extra names. It also runs the local Windows drive, process, service and event inventory probes under the current account, including response-budget checks.
+
+To check an existing Windows package from the checkout root, pass the executable as an absolute path on a local drive.
+
+```powershell
+node ./scripts/Verify-Inventory.mjs 'C:\path\to\package\Sentionce.Service.exe'
+```
+
+The verifier reports `nativeContracts: 29` for each profile in its JSON summary. The required stage covers the pinned metadata for the 29 native handlers and the behavior exercised by the inventory probes. Installed-service and release qualification have separate requirements in the [native contract checklist](NativeContracts.md).
 
 ### Packaged transfer
 

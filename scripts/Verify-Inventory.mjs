@@ -1,7 +1,7 @@
 // Run with Node and the absolute path to a built Windows package's Sentionce.Service.exe.
 import { spawn, spawnSync } from 'node:child_process'
-import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
-import { basename, dirname, isAbsolute, join, parse } from 'node:path'
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs'
+import { basename, dirname, join, normalize, parse, relative } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 
 const machine = 'Inventory-Check'
@@ -9,6 +9,10 @@ const budget = 2048
 const eventHandlers = ['event.system','event.application']
 const eventWindow = 1000
 const handlers = ['drive.list','process.list','service.list',...eventHandlers]
+const localControls = new Set(['mcp.heart','incident.decide','operation.status',
+  'catalog.list','catalog.branches','catalog.resolve','catalog.create','catalog.edit',
+  'catalog.enable','catalog.disable','catalog.delete','catalog.import',
+  'job.submit','job.status','job.cancel'])
 
 // Never include process output, response bodies or exception messages in diagnostics.
 class CheckFailure extends Error {}
@@ -102,7 +106,49 @@ function validateRows(handler,items) {
   }
 }
 
-async function verifyProfile(profile,node,worker,options) {
+async function verifyCatalog(call,{nativeContracts,assertNativeContracts}) {
+  const nativeIds = new Set(nativeContracts.map(({id})=>id))
+  const catalog = new Map()
+  const limit = 12
+  let offset = 0
+  do {
+    const data = await call('read','catalog.list',{args:{offset,limit}})
+    check(exact(data,['items','nextOffset']) && Array.isArray(data.items) &&
+      data.items.length>0 && data.items.length<=limit &&
+      (data.nextOffset===null || data.nextOffset===offset+data.items.length),'invalid catalog page')
+    for (const row of data.items) {
+      check(row && (nativeIds.has(row.id) || localControls.has(row.id)) && !catalog.has(row.id),
+        'unexpected or duplicate catalog ID')
+      check(row.handler===row.id && row.enabled===true && row.deleted===false && row.conflict===false,
+        'unexpected fresh catalog entry')
+      catalog.set(row.id,row)
+    }
+    offset = data.nextOffset
+  } while (offset!==null)
+
+  const descriptions = new Map()
+  for (const [id,row] of catalog) {
+    if (localControls.has(id)) continue
+    const description = await call('describe',id)
+    check(description.ref==='host.'+id && description.target===machine &&
+      description.revision===row.revision,'catalog description does not match its entry')
+    descriptions.set(id,description)
+  }
+  const rows = [...descriptions].map(([id,{handler,readOnly,inputSchema}])=>({id,handler,readOnly,inputSchema}))
+  try { assertNativeContracts(rows) }
+  catch { throw new CheckFailure('native catalog contracts did not match') }
+
+  const control = await call('describe','catalog.create')
+  const enumeration = control.inputSchema?.properties?.handler?.enum
+  check(control.handler==='catalog.create' && control.ref==='host.catalog.create' &&
+    control.target===machine && control.readOnly===false &&
+    Array.isArray(enumeration) && enumeration.length===nativeIds.size &&
+    new Set(enumeration).size===nativeIds.size && enumeration.every(id=>nativeIds.has(id)),
+    'catalog creation handler enum did not match')
+  return descriptions
+}
+
+async function verifyProfile(profile,node,worker,options,contracts) {
   const compact = profile==='compact'
   const child = spawn(node,[worker,'--machine',machine,'--state',join(options.cwd,profile),
     '--no-jobs',...(compact?['--compact']:[])],{...options,stdio:['pipe','pipe','ignore'],timeout:90_000})
@@ -175,11 +221,12 @@ async function verifyProfile(profile,node,worker,options) {
     check(isDeepStrictEqual(tools.map(tool=>tool.name).sort(),(compact?['define','search']:
       ['describe','read','run','search']).map(mode=>'capabilities.'+mode)),'unexpected public tools')
 
+    const descriptions = await verifyCatalog(call,contracts)
     for (const handler of handlers) {
       const eventLog = eventHandlers.includes(handler)
       const {matches} = await call('search',handler)
       check(matches.some(item=>item.ref==='host.'+handler && item.readOnly),handler+' missing from search')
-      const description = await call('describe',handler)
+      const description = descriptions.get(handler)
       check(description.handler===handler && description.target===machine && description.readOnly===true &&
         description.available!==false && exact(description.inputSchema.properties,['offset','limit']),
         handler+' incorrect description')
@@ -218,22 +265,30 @@ async function verifyProfile(profile,node,worker,options) {
     await find('drive.list',item=>item.root.toUpperCase()===parse(node).root.toUpperCase())
     await find('process.list',item=>item.pid===child.pid && item.name.toLowerCase()==='node',3)
     await find('service.list',item=>item.name.toLowerCase()==='rpcss' && item.status==='Running')
+    return {profile,requests,pages,maxBudgetedBytes,eventLogsWithRows,eventContinuations,
+      nativeContracts:descriptions.size}
   } finally {
     child.stdin.end()
     const code = await closed
     check(!failed && code===0,'packaged worker did not shut down cleanly')
   }
-  return {profile,requests,pages,maxBudgetedBytes,eventLogsWithRows,eventContinuations}
 }
 
 async function main() {
   const exe = process.argv[2]
-  check(process.argv.length===3 && isAbsolute(exe) && basename(exe)==='Sentionce.Service.exe',
-    'expected an absolute path to Sentionce.Service.exe')
+  check(process.platform==='win32','Windows required')
+  check(process.argv.length===3 && /^[A-Za-z]:\\/.test(exe) && normalize(exe)===exe &&
+    basename(exe)==='Sentionce.Service.exe','expected a local drive path to Sentionce.Service.exe')
+  const device = /^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])$/i
+  for (const part of exe.slice(3).split('\\')) {
+    check(!/[\x00-\x1f<>:"|?*]|[ .]$/.test(part) &&
+      !device.test(part.split('.')[0].replace(/ +$/,'')),'invalid package path')
+  }
+  const contracts = await import('./NativeContracts.mjs')
   const root = dirname(exe), node = join(root,'runtime','node.exe'), worker = join(root,'src','main.mjs')
   for (const file of [exe,node,worker])
-    check(lstatSync(file,{throwIfNoEntry:false})?.isFile(),'missing package file '+basename(file))
-  check(process.platform==='win32','Windows required')
+    check(lstatSync(file,{throwIfNoEntry:false})?.isFile() && relative(file,realpathSync.native(file))==='',
+      'missing or aliased package file '+basename(file))
   const refuse = join(import.meta.dirname,'..','refuse')
   mkdirSync(refuse,{recursive:true})
   check(lstatSync(refuse).isDirectory(),'invalid scratch directory')
@@ -244,7 +299,7 @@ async function main() {
     const options = {cwd,env,windowsHide:true,timeout:10_000,killSignal:'SIGKILL'}
     checkBoundary(exe,options)
     const results = []
-    for (const profile of ['standard','compact']) results.push(await verifyProfile(profile,node,worker,options))
+    for (const profile of ['standard','compact']) results.push(await verifyProfile(profile,node,worker,options,contracts))
     return results
   } finally {
     rmSync(cwd,{recursive:true,force:true,maxRetries:5,retryDelay:100})
